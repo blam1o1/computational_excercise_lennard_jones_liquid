@@ -8,6 +8,9 @@
 // functions below the struct, so they always agree with whatever was read from the file.
 struct Params {
 
+    // What to calculate
+    std::string mode = "structure"; // "structure" (g(r), S(q)) or "transport" (diffusion constant)
+
     // System
     int N = 864;                    // number of particles, must be 4 n^3 (FCC supercell)
     double density = 0.02;          // number density, A^-3
@@ -44,6 +47,25 @@ struct Params {
     double sq_qmin = 0.5;           // S(q) grid start, A^-1
     double sq_qmax = 15.0;          // S(q) grid end, A^-1
     double sq_dq = 0.01;            // S(q) grid spacing, A^-1
+
+    // Transport (used only when mode = transport; n_equil is shared, n_prod is not used)
+    std::string method = "combined"; // "direct", "single" or "combined" (see transport.h)
+    int n_snapshots = 40;           // NVT snapshots, each starting one NVE run (single: 1)
+    long snapshot_every = 1000;     // NVT steps between snapshots
+    long nve_steps = 4000;          // length of each NVE run, steps (direct: = corr_steps)
+    long corr_steps = 1000;         // longest correlation time, steps
+    int corr_every = 4;             // steps between points of the correlation functions
+    int origin_every = 40;          // steps between time origins (single, combined)
+    int n_blocks = 10;              // blocks for error bars (single)
+    double fit_start = 2.0;         // MSD slope is fitted over [fit_start, fit_end], ps
+    double fit_end = 5.0;
+
+    // Energy matching (single only): start the NVE run from a snapshot of typical energy
+    bool energy_match = true;       // on / off
+    long energy_avg_steps = 20000;  // NVT steps used for the mean and SD of K + U
+    double energy_tol = 1.0;        // accept if |E - <E>| <= energy_tol * SD
+    int energy_check_every = 50;    // NVT steps between candidate snapshots
+    long energy_max_checks = 5000;  // give up after this many candidates
 };
 
 Params read_params(const std::string& filename);

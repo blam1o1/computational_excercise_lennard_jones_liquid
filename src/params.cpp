@@ -61,6 +61,27 @@ Params read_params(const std::string& filename) {
         else if (key == "sq_qmin")       param >> p.sq_qmin;
         else if (key == "sq_qmax")       param >> p.sq_qmax;
         else if (key == "sq_dq")         param >> p.sq_dq;
+        else if (key == "mode")          param >> p.mode;
+        else if (key == "method")        param >> p.method;
+        else if (key == "n_snapshots")   param >> p.n_snapshots;
+        else if (key == "snapshot_every") param >> p.snapshot_every;
+        else if (key == "nve_steps")     param >> p.nve_steps;
+        else if (key == "corr_steps")    param >> p.corr_steps;
+        else if (key == "corr_every")    param >> p.corr_every;
+        else if (key == "origin_every")  param >> p.origin_every;
+        else if (key == "n_blocks")      param >> p.n_blocks;
+        else if (key == "fit_start")     param >> p.fit_start;
+        else if (key == "fit_end")       param >> p.fit_end;
+        else if (key == "energy_match") {
+            std::string value;
+            param >> value;
+            if (value != "on" && value != "off") throw std::runtime_error("energy_match must be 'on' or 'off'");
+            p.energy_match = (value == "on");
+        }
+        else if (key == "energy_avg_steps") param >> p.energy_avg_steps;
+        else if (key == "energy_tol")    param >> p.energy_tol;
+        else if (key == "energy_check_every") param >> p.energy_check_every;
+        else if (key == "energy_max_checks") param >> p.energy_max_checks;
         else if (key == "L")
             throw std::runtime_error("'L' is not an input: it is derived as (N / density)^(1/3)");
         else throw std::runtime_error("Unknown parameter: " + key);
@@ -81,6 +102,42 @@ Params read_params(const std::string& filename) {
 
 static void require(bool ok, const std::string& message) {
     if (!ok) throw std::runtime_error("Invalid parameters: " + message);
+}
+
+static void check_transport_params(const Params& p) {
+    const bool direct = p.method == "direct", single = p.method == "single";
+    require(direct || single || p.method == "combined", "method must be 'direct', 'single' or 'combined'");
+    require(p.thermostat == "nhc", "transport mode samples NVT, so thermostat must be 'nhc'");
+    require(!p.output_prefix.empty(), "transport mode needs an output_prefix (keeps separate jobs apart)");
+
+    // correlation functions
+    require(p.corr_every > 0 && p.corr_steps > 0, "corr_every and corr_steps must be positive");
+    require(p.corr_steps % p.corr_every == 0, "corr_steps must be a multiple of corr_every");
+    require(p.nve_steps % p.corr_every == 0, "nve_steps must be a multiple of corr_every");
+    require(p.nve_steps >= p.corr_steps, "nve_steps must be >= corr_steps");
+    require(p.fit_start >= 0 && p.fit_end >= p.fit_start + 2 * p.corr_every * p.dt,
+            "the fit window must satisfy 0 <= fit_start < fit_end and hold several points");
+    require(p.fit_end <= p.corr_steps * p.dt * (1 + 1e-9), "fit_end must be <= corr_steps * dt");
+
+    // sampling
+    if (direct) require(p.nve_steps == p.corr_steps, "direct method: nve_steps must equal corr_steps");
+    else require(p.origin_every > 0 && p.origin_every % p.corr_every == 0,
+                 "origin_every must be a positive multiple of corr_every");
+    if (single) {
+        require(p.n_snapshots == 1, "single method: n_snapshots must be 1");
+        require(p.n_blocks >= 2, "single method: n_blocks must be >= 2");
+        require(p.nve_steps / p.corr_every / p.n_blocks >= p.corr_steps / p.corr_every,
+                "single method: nve_steps / n_blocks must be >= corr_steps");
+    } else {
+        require(p.n_snapshots >= 2, "direct and combined methods: n_snapshots must be >= 2");
+        require(p.snapshot_every > 0, "snapshot_every must be positive");
+    }
+    if (single && p.energy_match) {
+        require(p.energy_avg_steps >= 10, "energy_avg_steps must be >= 10");
+        require(p.energy_tol > 0, "energy_tol must be positive");
+        require(p.energy_check_every > 0 && p.energy_max_checks > 0,
+                "energy_check_every and energy_max_checks must be positive");
+    }
 }
 
 void check_params(const Params& p) {
@@ -140,6 +197,10 @@ void check_params(const Params& p) {
     require(p.sq_qmin > 0, "sq_qmin must be positive");
     require(p.sq_qmax > p.sq_qmin, "sq_qmax must be larger than sq_qmin");
     require(p.sq_dq > 0, "sq_dq must be positive");
+
+    // transport
+    require(p.mode == "structure" || p.mode == "transport", "mode must be 'structure' or 'transport'");
+    if (p.mode == "transport") check_transport_params(p);
 }
 
 
@@ -163,5 +224,22 @@ void print_params(const Params& p, std::ostream& os) {
        << ", traj_every = " << p.traj_every << ", sample_every = " << p.sample_every << "\n"
        << "#   g(r): dr = " << p.gr_dr << " A, r_max = L/2 = " << 0.5 * box_length(p) << " A; S(q): q = "
        << p.sq_qmin << " ... " << p.sq_qmax << " A^-1, dq = " << p.sq_dq << " A^-1\n";
+    if (p.mode == "transport") {
+        os << "#   mode = transport, method = " << p.method << ": " << p.n_snapshots << " NVE run(s) of "
+           << p.nve_steps << " steps (" << p.nve_steps * p.dt << " ps)";
+        if (p.method != "single") os << ", one every " << p.snapshot_every << " NVT steps";
+        os << "\n#   correlation to " << p.corr_steps * p.dt << " ps every " << p.corr_every * p.dt
+           << " ps, origins: ";
+        if (p.method == "direct") os << "t = 0 only";
+        else os << "every " << p.origin_every * p.dt << " ps";
+        os << "; MSD fit " << p.fit_start << " - " << p.fit_end << " ps\n";
+        if (p.method == "single") {
+            os << "#   n_blocks = " << p.n_blocks << ", energy_match = " << (p.energy_match ? "on" : "off");
+            if (p.energy_match)
+                os << ": averaged over " << p.energy_avg_steps << " steps, tolerance " << p.energy_tol
+                   << " SD, checked every " << p.energy_check_every << " steps";
+            os << "\n";
+        }
+    }
     if (!p.output_prefix.empty()) os << "#   output_prefix = " << p.output_prefix << "\n";
 }

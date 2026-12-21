@@ -97,3 +97,110 @@ void write_sq(const std::string& path, const Params& p, const RadialDistribution
         file << line;
     }
 }
+
+
+// ---------------------------------------------------------------- transport
+
+// one value per block, e.g. the VACF of every block at lag n
+template <class F>
+static MeanError over_blocks(const std::vector<TransportBlock>& blocks, F value) {
+    std::vector<double> x;
+    for (const TransportBlock& b : blocks) x.push_back(value(b));
+    return mean_and_error(x);
+}
+
+static void write_transport_title(std::ostream& os, const Params& p, const char* what, std::size_t n_blocks) {
+    os << "# " << what << ", method = " << p.method << ", N = " << p.N << ", T = " << p.T << " K, "
+       << n_blocks << " independent estimates (error = standard error over them)\n";
+}
+
+
+void write_correlation_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks) {
+    std::ofstream file = open_output(path);
+    write_transport_title(file, p, "VACF and MSD of every snapshot/block", blocks.size());
+    file << "# block      t[ps]  VACF[A^2/ps^2]       MSD[A^2]    origins\n";
+    char line[128];
+    for (std::size_t b = 0; b < blocks.size(); ++b) {
+        const CorrelationCurve& c = blocks[b].curve;
+        for (std::size_t n = 0; n < c.vacf.size(); ++n) {
+            std::snprintf(line, sizeof(line), "%7zu %10.4f %15.8f %14.8f %10ld\n", b, n * p.corr_every * p.dt,
+                          c.vacf[n], c.msd[n], c.count[n]);
+            file << line;
+        }
+    }
+}
+
+
+void write_vacf(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks) {
+    std::ofstream file = open_output(path);
+    write_transport_title(file, p, "velocity autocorrelation function", blocks.size());
+    file << "# C(t) = (1/N) sum_i <v_i(0) . v_i(t)>,  D(t) = (1/3) int_0^t C(t') dt'\n"
+         << "#   t[ps]  C[A^2/ps^2]        error       C/C(0)   D[A^2/ps]        error\n";
+    std::vector<std::vector<double>> D;
+    for (const TransportBlock& b : blocks) D.push_back(green_kubo_integral(b.curve.vacf, p.corr_every * p.dt));
+    const double C0 = over_blocks(blocks, [](const TransportBlock& b) { return b.curve.vacf[0]; }).mean;
+    char line[128];
+    for (std::size_t n = 0; n < D[0].size(); ++n) {
+        const MeanError C = over_blocks(blocks, [n](const TransportBlock& b) { return b.curve.vacf[n]; });
+        std::vector<double> D_n;
+        for (const std::vector<double>& d : D) D_n.push_back(d[n]);
+        const MeanError I = mean_and_error(D_n);
+        std::snprintf(line, sizeof(line), "%9.4f %12.6f %12.6f %12.6f %11.6f %12.6f\n", n * p.corr_every * p.dt,
+                      C.mean, C.error, C.mean / C0, I.mean, I.error);
+        file << line;
+    }
+}
+
+
+void write_msd(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks) {
+    std::ofstream file = open_output(path);
+    write_transport_title(file, p, "mean-square displacement (unwrapped positions)", blocks.size());
+    file << "# D = slope / 6 over " << p.fit_start << " - " << p.fit_end << " ps\n"
+         << "#   t[ps]     MSD[A^2]        error\n";
+    char line[128];
+    for (std::size_t n = 0; n < blocks.at(0).curve.msd.size(); ++n) {
+        const MeanError M = over_blocks(blocks, [n](const TransportBlock& b) { return b.curve.msd[n]; });
+        std::snprintf(line, sizeof(line), "%9.4f %12.6f %12.6f\n", n * p.corr_every * p.dt, M.mean, M.error);
+        file << line;
+    }
+}
+
+
+void write_diffusion(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks) {
+    std::ofstream file = open_output(path);
+    const double per_particle = 1.0 / (p.N * epsilon_internal(p));
+    write_transport_title(file, p, "diffusion constant", blocks.size());
+    file << "# D_VACF: integral to " << p.corr_steps * p.dt << " ps;  D_MSD: slope over " << p.fit_start << " - "
+         << p.fit_end << " ps;  E = K + U at the start of the NVE run\n"
+         << "# block snapshot t_snap[ps]    E/N[eps]  <T_kin>[K]  max|dE/E|  origins D_VACF[A^2/ps] D_MSD[A^2/ps]\n";
+    char line[192];
+    for (std::size_t k = 0; k < blocks.size(); ++k) {
+        const TransportBlock& b = blocks[k];
+        std::snprintf(line, sizeof(line), "%7zu %8d %10.3f %11.6f %11.4f %10.2e %8ld %14.6f %13.6f\n", k, b.snapshot,
+                      b.t_snapshot, b.E * per_particle, b.T_mean, b.drift, b.curve.count[0], b.D_vacf, b.D_msd);
+        file << line;
+    }
+    const MeanError T = over_blocks(blocks, [](const TransportBlock& b) { return b.T_mean; });
+    const MeanError gk = over_blocks(blocks, [](const TransportBlock& b) { return b.D_vacf; });
+    const MeanError ein = over_blocks(blocks, [](const TransportBlock& b) { return b.D_msd; });
+    std::snprintf(line, sizeof(line), "# mean: <T_kin> = %.4f +- %.4f K, D_VACF = %.6f +- %.6f, D_MSD = %.6f +- %.6f A^2/ps\n",
+                  T.mean, T.error, gk.mean, gk.error, ein.mean, ein.error);
+    file << line;
+}
+
+
+void write_energy_match_header(std::ostream& os, const Params& p, const EnergyStats& stats) {
+    const double unit = 1.0 / (p.N * epsilon_internal(p));
+    os << std::setprecision(8) << "# energy matching: E = K + U, NVT average over " << p.energy_avg_steps << " steps\n"
+       << "# <E>/N = " << stats.mean * unit << " eps, SD = " << stats.sd * unit << ", error of mean = "
+       << stats.error * unit << "; accept if |E - <E>| <= " << p.energy_tol << " SD\n"
+       << "#      step   time[ps]    E/N[eps]  (E-<E>)/SD  accepted\n";
+}
+
+void write_energy_match_line(std::ostream& os, const System& sys, double E, const EnergyStats& stats,
+                             double epsilon, bool accepted) {
+    char line[128];
+    std::snprintf(line, sizeof(line), "%11ld %10.4f %11.6f %11.4f %9d\n", sys.step, sys.time, E / (sys.N * epsilon),
+                  (E - stats.mean) / stats.sd, accepted ? 1 : 0);
+    os << line;
+}

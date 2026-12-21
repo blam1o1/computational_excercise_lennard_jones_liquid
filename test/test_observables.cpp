@@ -1,5 +1,5 @@
 // Validation of the observables (Delta E, <T_kin>, g(r), S(q)) and of the output formats.
-// Build: g++ -std=c++17 -O2 -Wall -Wextra -o bin/test_observables test/test_observables.cpp src/output.cpp src/observables.cpp src/integrator.cpp src/thermostat.cpp src/force.cpp src/system.cpp src/params.cpp src/init.cpp
+// Build: g++ -std=c++17 -O2 -Wall -Wextra -o bin/test_observables test/test_observables.cpp src/output.cpp src/observables.cpp src/integrator.cpp src/thermostat.cpp src/force.cpp src/system.cpp src/params.cpp src/init.cpp src/correlation.cpp
 // Run:   ./bin/test_observables [seed]
 
 #include <algorithm>

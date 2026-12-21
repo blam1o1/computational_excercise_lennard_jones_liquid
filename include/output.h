@@ -10,6 +10,7 @@
 #include "observables.h"
 #include "params.h"
 #include "system.h"
+#include "transport.h"
 
 // p.output_prefix + name
 std::string output_path(const Params& p, const std::string& name);
@@ -38,3 +39,17 @@ void write_gr(const std::string& path, const Params& p, const RadialDistribution
               const std::vector<double>& g);
 void write_sq(const std::string& path, const Params& p, const RadialDistribution& rdf,
               const std::vector<double>& q, const std::vector<double>& S);
+
+// Transport results
+//   corr_blocks.dat:   block  t[ps]  VACF  MSD  origins      (every snapshot/block, for re-analysis)
+//   vacf.dat:          t[ps]  C(t)  error  C(t)/C(0)  D(t) = (1/3) int_0^t C  error
+//   msd.dat:           t[ps]  MSD(t)  error
+//   diffusion.dat:     one line per snapshot/block, then the means with error bars
+//   energy_match.dat:  every candidate snapshot of the single method
+void write_correlation_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
+void write_vacf(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
+void write_msd(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
+void write_diffusion(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
+void write_energy_match_header(std::ostream& os, const Params& p, const EnergyStats& stats);
+void write_energy_match_line(std::ostream& os, const System& sys, double E, const EnergyStats& stats,
+                             double epsilon, bool accepted);
