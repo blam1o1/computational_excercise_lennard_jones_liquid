@@ -60,6 +60,7 @@ void compute_forces(System& sys, const LennardJones& lj) {
     const std::vector<Vec3>& pos = sys.positions;
     F.assign(N, Vec3{});
     double U = 0.0, W = 0.0;
+    SymTensor Wt;
 
     for (int i = 0; i < N - 1; ++i) {
         const Vec3 ri = pos[i];
@@ -90,10 +91,17 @@ void compute_forces(System& sys, const LennardJones& lj) {
             F[j] -= fij;                                // Newton's third law
             U += u;
             W += f_over_r * r2;                         // r_ij . F_ij
+            Wt.xx += fij.x * d.x;                       // F_ij,a r_ij,b
+            Wt.yy += fij.y * d.y;
+            Wt.zz += fij.z * d.z;
+            Wt.xy += fij.x * d.y;
+            Wt.xz += fij.x * d.z;
+            Wt.yz += fij.y * d.z;
         }
         F[i] += Fi;
     }
 
     sys.potential_energy = U;
     sys.virial = W;
+    sys.virial_tensor = Wt;
 }

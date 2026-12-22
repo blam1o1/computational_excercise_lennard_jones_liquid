@@ -41,15 +41,23 @@ void write_sq(const std::string& path, const Params& p, const RadialDistribution
               const std::vector<double>& q, const std::vector<double>& S);
 
 // Transport results
-//   corr_blocks.dat:   block  t[ps]  VACF  MSD  origins      (every snapshot/block, for re-analysis)
+//   corr_blocks.dat:   block  t[ps]  VACF  MSD  origins  six stress ACFs   (every snapshot/block: all
+//                      that combine_runs needs, so splitting a run into jobs loses nothing)
 //   vacf.dat:          t[ps]  C(t)  error  C(t)/C(0)  D(t) = (1/3) int_0^t C  error
 //   msd.dat:           t[ps]  MSD(t)  error
 //   diffusion.dat:     one line per snapshot/block, then the means with error bars
+//   viscosity.dat:     t[ps]  C(t)  error  C(t)/C(0)  eta(t) = V/(kB T) int_0^t C  error
+//   viscosity_blocks.dat:  one line per snapshot/block: eta and its six components at visc_cutoff
 //   energy_match.dat:  every candidate snapshot of the single method
-void write_correlation_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
+void write_correlation_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks,
+                              const std::vector<unsigned>& seeds);
+std::vector<TransportBlock> read_correlation_blocks(const std::string& path, const Params& p,
+                                                    std::vector<unsigned>& seeds);
 void write_vacf(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
 void write_msd(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
 void write_diffusion(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
+void write_viscosity(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
+void write_viscosity_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
 void write_energy_match_header(std::ostream& os, const Params& p, const EnergyStats& stats);
 void write_energy_match_line(std::ostream& os, const System& sys, double E, const EnergyStats& stats,
                              double epsilon, bool accepted);

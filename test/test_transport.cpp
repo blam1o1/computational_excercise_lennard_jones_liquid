@@ -48,6 +48,7 @@ static Params small_params(const std::string& method, unsigned seed) {
     p.origin_every = 20;
     p.fit_start = 0.5;
     p.fit_end = 1.0;
+    p.visc_cutoff = 0.6;
     p.energy_avg_steps = 2000;
     p.energy_check_every = 10;
     return p;
@@ -61,7 +62,8 @@ static std::string slurp(const std::string& path) {
 }
 
 static void clean_up() {
-    for (const char* f : {"thermo_equil", "thermo_nvt", "corr_blocks", "vacf", "msd", "diffusion", "energy_match"})
+    for (const char* f : {"thermo_equil", "thermo_nvt", "corr_blocks", "vacf", "msd", "diffusion", "viscosity",
+                          "viscosity_blocks", "energy_match"})
         std::remove((std::string("test_transport_") + f + ".dat").c_str());
 }
 

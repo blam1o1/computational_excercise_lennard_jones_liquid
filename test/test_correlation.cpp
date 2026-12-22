@@ -47,12 +47,12 @@ int main(int argc, char* argv[]) {
         const int n = 5000;                       // 50 ps: up to 20 box lengths
         Unwrapper u(sys);
         CorrelationAccumulator acc(1000, 7, n, 1);
-        acc.add(u.positions, sys.velocities);
+        acc.add(u.positions, sys.velocities, ShearComponents{});
         for (int s = 1; s <= n; ++s) {
             for (int i = 0; i < 2; ++i) sys.positions[i] += dt * sys.velocities[i];
             wrap_positions(sys);
             u.update(sys);
-            acc.add(u.positions, sys.velocities);
+            acc.add(u.positions, sys.velocities, ShearComponents{});
         }
         double err = 0.0;
         for (int i = 0; i < 2; ++i)
@@ -79,10 +79,13 @@ int main(int argc, char* argv[]) {
                 r[s][i] = {normal(rng), normal(rng), normal(rng)};
                 v[s][i] = {normal(rng), normal(rng), normal(rng)};
             }
+        std::vector<ShearComponents> P(n + 1);
+        for (ShearComponents& x : P)
+            for (double& y : x) y = normal(rng);
         for (int every : {0, 1, 7}) {
             for (int blocks : {1, 4}) {
                 CorrelationAccumulator acc(lags, every, n, every == 0 ? 1 : blocks);
-                for (int s = 0; s <= n; ++s) acc.add(r[s], v[s]);
+                for (int s = 0; s <= n; ++s) acc.add(r[s], v[s], P[s]);
                 const std::vector<CorrelationCurve> c = acc.curves();
                 const int nb = static_cast<int>(c.size()), len = n / nb;
                 double err = 0.0;
@@ -90,6 +93,7 @@ int main(int argc, char* argv[]) {
                 for (int b = 0; b < nb; ++b)
                     for (int k = 0; k <= lags; ++k) {
                         double vv = 0.0, rr = 0.0;
+                        ShearComponents pp{};
                         long m = 0;
                         for (int s = b * len; s < (b + 1) * len && s + k <= n; ++s) {
                             if (every == 0 ? s != 0 : s % every != 0) continue;
@@ -97,9 +101,12 @@ int main(int argc, char* argv[]) {
                                 vv += dot(v[s][i], v[s + k][i]) / N;
                                 rr += magnitude_squared(r[s + k][i] - r[s][i]) / N;
                             }
+                            for (int a = 0; a < N_SHEAR; ++a) pp[a] += P[s][a] * P[s + k][a];
                             ++m;
                         }
                         err = std::max({err, std::abs(c[b].vacf[k] - vv / m), std::abs(c[b].msd[k] - rr / m)});
+                        for (int a = 0; a < N_SHEAR; ++a)
+                            err = std::max(err, std::abs(c[b].stress[a][k] - pp[a] / m));
                         counts = counts && c[b].count[k] == m;
                     }
                 check(err < 1e-12 && counts, "origin every " + std::to_string(every) + " samples, " +

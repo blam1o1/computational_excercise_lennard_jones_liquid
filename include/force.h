@@ -32,6 +32,6 @@ struct LennardJones {
     double pair_dudr(double r) const;             // d(uS)/dr = u'S + uS'
 };
 
-// Fills sys.forces, sys.potential_energy and sys.virial at the current positions.
+// Fills sys.forces, sys.potential_energy, sys.virial and sys.virial_tensor at the current positions.
 // All pairs i < j, minimum-image separations; requires rc < L/2.
 void compute_forces(System& sys, const LennardJones& lj);

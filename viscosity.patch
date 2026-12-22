@@ -1,0 +1,1167 @@
+diff --git a/include/correlation.h b/include/correlation.h
+index 556a660..5ceddeb 100644
+--- a/include/correlation.h
++++ b/include/correlation.h
+@@ -1,12 +1,14 @@
+ // header file for correlation.cpp
+ 
+-// time correlation functions for self-diffusion: velocity autocorrelation function (VACF) and
+-// mean-square displacement (MSD), and the diffusion constant from each.
++// time correlation functions: velocity autocorrelation function (VACF) and mean-square displacement
++// (MSD) for the diffusion constant, shear-stress autocorrelation functions for the viscosity.
+ // Calculations only: the NVT/NVE loops live in transport.h, writing files in output.h.
+ 
+ #pragma once
++#include <array>
+ #include <deque>
+ #include <vector>
++#include "observables.h"
+ #include "system.h"
+ #include "vec3.h"
+ 
+@@ -27,12 +29,14 @@ struct Unwrapper {
+ };
+ 
+ 
+-// ---------------------------------------------------------------- VACF and MSD
++// ---------------------------------------------------------------- correlation functions
+ 
+ // One independent estimate of the correlation functions, lag index n = 0 ... n_lags
+ struct CorrelationCurve {
+     std::vector<double> vacf;       // (1/N) sum_i <v_i(0) . v_i(t_n)>,       A^2 / ps^2
+     std::vector<double> msd;        // (1/N) sum_i <|u_i(t_n) - u_i(0)|^2>,   A^2
++    std::array<std::vector<double>, N_SHEAR> stress;   // <P_k(0) P_k(t_n)>, each shear component k
++                                                       // on its own, [amu / (A ps^2)]^2
+     std::vector<long> count;        // time origins averaged at each lag
+ };
+ 
+@@ -45,7 +49,8 @@ class CorrelationAccumulator {
+   public:
+     CorrelationAccumulator(int n_lags, long origin_every, long n_samples, int n_blocks);
+ 
+-    void add(const std::vector<Vec3>& unwrapped, const std::vector<Vec3>& velocities);
++    void add(const std::vector<Vec3>& unwrapped, const std::vector<Vec3>& velocities,
++             const ShearComponents& shear);
+     std::vector<CorrelationCurve> curves() const;    // one normalized curve per block
+ 
+   private:
+@@ -53,6 +58,7 @@ class CorrelationAccumulator {
+         long sample;
+         int block;
+         std::vector<Vec3> r, v;
++        ShearComponents shear;
+     };
+     int n_lags;
+     long origin_every, n_samples;
+@@ -71,6 +77,16 @@ std::vector<double> green_kubo_integral(const std::vector<double>& vacf, double
+ double einstein_diffusion(const std::vector<double>& msd, double dt, double t_start, double t_end);
+ 
+ 
++// ---------------------------------------------------------------- shear viscosity
++
++// average of the six shear autocorrelation functions at every lag
++std::vector<double> mean_stress_acf(const CorrelationCurve& curve);
++
++// eta(t_n) = V / (kB T) int_0^{t_n} C(t) dt in mPa s, for every n (trapezoidal rule).
++// With C = mean_stress_acf this is eqn. (13.3.18); with one component, eqn. (13.3.16).
++std::vector<double> viscosity_integral(const std::vector<double>& acf, double dt, double V, double T);
++
++
+ // ---------------------------------------------------------------- error bars
+ 
+ struct MeanError {
+diff --git a/include/force.h b/include/force.h
+index dca3257..ee6d733 100644
+--- a/include/force.h
++++ b/include/force.h
+@@ -32,6 +32,6 @@ struct LennardJones {
+     double pair_dudr(double r) const;             // d(uS)/dr = u'S + uS'
+ };
+ 
+-// Fills sys.forces, sys.potential_energy and sys.virial at the current positions.
++// Fills sys.forces, sys.potential_energy, sys.virial and sys.virial_tensor at the current positions.
+ // All pairs i < j, minimum-image separations; requires rc < L/2.
+ void compute_forces(System& sys, const LennardJones& lj);
+\ No newline at end of file
+diff --git a/include/observables.h b/include/observables.h
+index b652f6e..5243cfe 100644
+--- a/include/observables.h
++++ b/include/observables.h
+@@ -4,6 +4,7 @@
+ // Calculations only: writing them to files lives in output.h.
+ 
+ #pragma once
++#include <array>
+ #include <cstddef>
+ #include <vector>
+ #include "vec3.h"
+@@ -28,6 +29,16 @@ double kinetic_energy(const std::vector<Vec3>& velocities, double mass);
+ // T_kin = 2K / ((3N - 3) * kB)    [K]
+ double temperature(const std::vector<Vec3>& velocities, double mass);
+ 
++// P_ab = (1/V) [sum_i m v_i,a v_i,b + sum_{i<j} F_ij,a r_ij,b]    [amu / (A ps^2)]
++// Uses sys.virial_tensor, so the forces must be current (true after every integration step).
++SymTensor pressure_tensor(const System& sys);
++
++// The six components averaged in the Green-Kubo viscosity, eqn. (13.3.18), in this order:
++//   P_xy, P_xz, P_yz, (P_xx - P_yy)/2, (P_yy - P_zz)/2, (P_xx - P_zz)/2
++constexpr int N_SHEAR = 6;
++using ShearComponents = std::array<double, N_SHEAR>;
++ShearComponents shear_components(const SymTensor& P);
++
+ 
+ // ---------------------------------------------------------------- running averages
+ 
+diff --git a/include/output.h b/include/output.h
+index b306ff3..d5f0e5c 100644
+--- a/include/output.h
++++ b/include/output.h
+@@ -41,15 +41,23 @@ void write_sq(const std::string& path, const Params& p, const RadialDistribution
+               const std::vector<double>& q, const std::vector<double>& S);
+ 
+ // Transport results
+-//   corr_blocks.dat:   block  t[ps]  VACF  MSD  origins      (every snapshot/block, for re-analysis)
++//   corr_blocks.dat:   block  t[ps]  VACF  MSD  origins  six stress ACFs   (every snapshot/block: all
++//                      that combine_runs needs, so splitting a run into jobs loses nothing)
+ //   vacf.dat:          t[ps]  C(t)  error  C(t)/C(0)  D(t) = (1/3) int_0^t C  error
+ //   msd.dat:           t[ps]  MSD(t)  error
+ //   diffusion.dat:     one line per snapshot/block, then the means with error bars
++//   viscosity.dat:     t[ps]  C(t)  error  C(t)/C(0)  eta(t) = V/(kB T) int_0^t C  error
++//   viscosity_blocks.dat:  one line per snapshot/block: eta and its six components at visc_cutoff
+ //   energy_match.dat:  every candidate snapshot of the single method
+-void write_correlation_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
++void write_correlation_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks,
++                              const std::vector<unsigned>& seeds);
++std::vector<TransportBlock> read_correlation_blocks(const std::string& path, const Params& p,
++                                                    std::vector<unsigned>& seeds);
+ void write_vacf(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
+ void write_msd(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
+ void write_diffusion(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
++void write_viscosity(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
++void write_viscosity_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks);
+ void write_energy_match_header(std::ostream& os, const Params& p, const EnergyStats& stats);
+ void write_energy_match_line(std::ostream& os, const System& sys, double E, const EnergyStats& stats,
+                              double epsilon, bool accepted);
+diff --git a/include/params.h b/include/params.h
+index a056a31..056ba18 100644
+--- a/include/params.h
++++ b/include/params.h
+@@ -9,7 +9,7 @@
+ struct Params {
+ 
+     // What to calculate
+-    std::string mode = "structure"; // "structure" (g(r), S(q)) or "transport" (diffusion constant)
++    std::string mode = "structure"; // "structure" (g(r), S(q)) or "transport" (diffusion, viscosity)
+ 
+     // System
+     int N = 864;                    // number of particles, must be 4 n^3 (FCC supercell)
+@@ -59,6 +59,7 @@ struct Params {
+     int n_blocks = 10;              // blocks for error bars (single)
+     double fit_start = 2.0;         // MSD slope is fitted over [fit_start, fit_end], ps
+     double fit_end = 5.0;
++    double visc_cutoff = 2.0;       // upper limit of the viscosity integral, ps (fix it before the run)
+ 
+     // Energy matching (single only): start the NVE run from a snapshot of typical energy
+     bool energy_match = true;       // on / off
+diff --git a/include/system.h b/include/system.h
+index 13aed55..a9d1b32 100644
+--- a/include/system.h
++++ b/include/system.h
+@@ -25,7 +25,8 @@ struct System {
+ 
+     // set by compute_forces at the current positions
+     double potential_energy = 0.0;  // amu A^2 / ps^2
+-    double virial = 0.0;            // sum_{i<j} r_ij . F_ij (minimum image), for pressure later
++    double virial = 0.0;            // sum_{i<j} r_ij . F_ij (minimum image)
++    SymTensor virial_tensor;        // sum_{i<j} F_ij,a r_ij,b (same pairs); its trace is `virial`
+ 
+     // time
+     long step = 0;
+diff --git a/include/transport.h b/include/transport.h
+index f8f1aef..eac040e 100644
+--- a/include/transport.h
++++ b/include/transport.h
+@@ -1,6 +1,6 @@
+ // header file for transport.cpp
+ 
+-// transport coefficients from equilibrium time correlation functions (currently: diffusion).
++// transport coefficients from equilibrium time correlation functions (diffusion, shear viscosity).
+ // One NVT (Nose-Hoover chain) run supplies starting configurations; correlation functions are
+ // measured on NVE branches, which are copies, so the NVT run never notices them.
+ //
+@@ -10,6 +10,8 @@
+ //   combined   n_snapshots, longer     many                       one per snapshot
+ 
+ #pragma once
++#include <array>
++#include <string>
+ #include <vector>
+ #include "correlation.h"
+ #include "force.h"
+@@ -26,8 +28,13 @@ struct TransportBlock {
+     CorrelationCurve curve;
+     double D_vacf = 0.0;            // A^2 / ps, Green-Kubo, integrated to corr_steps
+     double D_msd = 0.0;             // A^2 / ps, Einstein, slope over [fit_start, fit_end]
++    double eta = 0.0;               // mPa s, eqn. (13.3.18), integrated to visc_cutoff
++    std::array<double, N_SHEAR> eta_component{};   // the same from each shear component alone
+ };
+ 
++// Fills D_vacf, D_msd, eta and eta_component from block.curve
++void evaluate_block(TransportBlock& block, const Params& p);
++
+ // Mean, standard deviation and standard error of K + U along the NVT run
+ struct EnergyStats {
+     double mean = 0.0;
+@@ -45,3 +52,9 @@ std::vector<TransportBlock> run_nve(System sys, const LennardJones& lj, const Pa
+ 
+ // Whole calculation for p.method; writes the output files and returns every estimate
+ std::vector<TransportBlock> run_transport(const Params& p);
++
++// Merges finished jobs that differ only in seed (and number of snapshots): reads
++// <prefix>corr_blocks.dat of each, then writes the usual result files under p.output_prefix.
++// Throws if the jobs' settings differ from p or if two jobs share a seed.
++std::vector<TransportBlock> combine_runs(const Params& p, const std::vector<std::string>& prefixes);
++
+diff --git a/include/units.h b/include/units.h
+index 0bb9786..c9718a5 100644
+--- a/include/units.h
++++ b/include/units.h
+@@ -20,4 +20,8 @@ constexpr double KB = 0.8314462621026538;
+ 
+ constexpr double PI = 3.14159265358979323846;
+ 
++// 1 amu / (A ps) in mPa s  (viscosity)
++//   = 1.66053906660e-27 kg / (1e-10 m * 1e-12 s) * 1e3 mPa/Pa
++constexpr double MPA_S = 0.0166053906660;
++
+ }  // namespace units
+\ No newline at end of file
+diff --git a/include/vec3.h b/include/vec3.h
+index c684129..610a2d8 100644
+--- a/include/vec3.h
++++ b/include/vec3.h
+@@ -38,6 +38,14 @@ struct Vec3 {
+     }
+ };
+ 
++// Symmetric 3 x 3 tensor (pair virial, pressure): six independent components
++struct SymTensor {
++    double xx = 0.0, yy = 0.0, zz = 0.0;
++    double xy = 0.0, xz = 0.0, yz = 0.0;
++
++    double trace() const { return xx + yy + zz; }
++};
++
+ 
+ // Vector operations
+ 
+diff --git a/input_combined.txt b/input_combined.txt
+index 48b04d4..6f2aba2 100644
+--- a/input_combined.txt
++++ b/input_combined.txt
+@@ -1,4 +1,4 @@
+-# Diffusion constant, combined method: several NVE runs, many time origins in each
++# Diffusion constant and shear viscosity, combined method: several NVE runs, many time origins in each
+ # Units: Angstrom, amu, K, ps. Potential lengths are in units of sigma.
+ mode           transport
+ method         combined
+@@ -38,3 +38,4 @@ corr_every     4        # one point every 0.02 ps
+ origin_every   40       # a new time origin every 0.2 ps
+ fit_start      2.0      # MSD fit window, ps
+ fit_end        5.0
++visc_cutoff    2.0      # upper limit of the viscosity integral, ps
+diff --git a/input_direct.txt b/input_direct.txt
+index e2634dc..400a840 100644
+--- a/input_direct.txt
++++ b/input_direct.txt
+@@ -1,4 +1,4 @@
+-# Diffusion constant, direct method: many short NVE runs, one time origin each
++# Diffusion constant and shear viscosity, direct method: many short NVE runs, one time origin each
+ # Units: Angstrom, amu, K, ps. Potential lengths are in units of sigma.
+ mode           transport
+ method         direct
+@@ -37,3 +37,4 @@ corr_steps     1000     # longest correlation time (5 ps)
+ corr_every     4        # one point every 0.02 ps
+ fit_start      2.0      # MSD fit window, ps
+ fit_end        5.0
++visc_cutoff    2.0      # upper limit of the viscosity integral, ps
+diff --git a/input_single.txt b/input_single.txt
+index 368301e..f3149c3 100644
+--- a/input_single.txt
++++ b/input_single.txt
+@@ -1,4 +1,4 @@
+-# Diffusion constant, single-trajectory method: one long NVE run, many time origins
++# Diffusion constant and shear viscosity, single-trajectory method: one long NVE run, many time origins
+ # Units: Angstrom, amu, K, ps. Potential lengths are in units of sigma.
+ mode           transport
+ method         single
+@@ -45,3 +45,4 @@ corr_every     4        # one point every 0.02 ps
+ origin_every   40       # a new time origin every 0.2 ps
+ fit_start      2.0      # MSD fit window, ps
+ fit_end        5.0
++visc_cutoff    2.0      # upper limit of the viscosity integral, ps
+diff --git a/src/combine.cpp b/src/combine.cpp
+new file mode 100644
+index 0000000..9367bf2
+--- /dev/null
++++ b/src/combine.cpp
+@@ -0,0 +1,33 @@
++// Combines finished transport jobs that differ only in their seed, e.g. a direct run split into several.
++// Usage: ./bin/combine <input file> <output prefix> <run prefix 1> [<run prefix 2> ...]
++//
++// The input file is that of any one of the jobs. Every snapshot/block of every job counts as one
++// independent estimate, exactly as if they had come from a single run. The analysis windows
++// (fit_start, fit_end, visc_cutoff) are taken from the input file, so giving one run and an edited
++// input file also re-analyses it without a new simulation.
++
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++#include "../include/params.h"
++#include "../include/transport.h"
++
++
++int main(int argc, char* argv[]) {
++    try {
++        if (argc < 4) {
++            std::cerr << "Usage: combine <input file> <output prefix> <run prefix 1> [<run prefix 2> ...]\n";
++            return 1;
++        }
++        Params p = read_params(argv[1]);
++        p.output_prefix = argv[2];
++        check_params(p);
++        if (p.mode != "transport") throw std::runtime_error("the input file must have mode = transport");
++        combine_runs(p, std::vector<std::string>(argv + 3, argv + argc));
++    } catch (const std::exception& e) {
++        std::cerr << "Error: " << e.what() << "\n";
++        return 1;
++    }
++    return 0;
++}
+diff --git a/src/correlation.cpp b/src/correlation.cpp
+index 5db52c8..ab20888 100644
+--- a/src/correlation.cpp
++++ b/src/correlation.cpp
+@@ -1,4 +1,5 @@
+ #include "../include/correlation.h"
++#include "../include/units.h"
+ #include <cmath>
+ #include <limits>
+ #include <stdexcept>
+@@ -15,7 +16,7 @@ void Unwrapper::update(const System& sys) {
+ }
+ 
+ 
+-// ---------------------------------------------------------------- VACF and MSD
++// ---------------------------------------------------------------- correlation functions
+ 
+ CorrelationAccumulator::CorrelationAccumulator(int n_lags_, long origin_every_, long n_samples_, int n_blocks)
+     : n_lags(n_lags_), origin_every(origin_every_), n_samples(n_samples_) {
+@@ -26,12 +27,14 @@ CorrelationAccumulator::CorrelationAccumulator(int n_lags_, long origin_every_,
+     CorrelationCurve zero;
+     zero.vacf.assign(n_lags + 1, 0.0);
+     zero.msd.assign(n_lags + 1, 0.0);
++    for (std::vector<double>& s : zero.stress) s.assign(n_lags + 1, 0.0);
+     zero.count.assign(n_lags + 1, 0);
+     sums.assign(n_blocks, zero);
+ }
+ 
+ 
+-void CorrelationAccumulator::add(const std::vector<Vec3>& unwrapped, const std::vector<Vec3>& velocities) {
++void CorrelationAccumulator::add(const std::vector<Vec3>& unwrapped, const std::vector<Vec3>& velocities,
++                                 const ShearComponents& shear) {
+     if (sample > n_samples) throw std::runtime_error("CorrelationAccumulator::add: more samples than announced");
+ 
+     // drop the origin that is now too old
+@@ -41,7 +44,7 @@ void CorrelationAccumulator::add(const std::vector<Vec3>& unwrapped, const std::
+     const bool is_origin = (origin_every == 0) ? sample == 0 : sample % origin_every == 0 && sample < n_samples;
+     if (is_origin) {
+         const int block = static_cast<int>(sample * static_cast<long>(sums.size()) / n_samples);
+-        origins.push_back({sample, block, unwrapped, velocities});
++        origins.push_back({sample, block, unwrapped, velocities, shear});
+     }
+ 
+     // correlate the current sample with every live origin
+@@ -56,6 +59,7 @@ void CorrelationAccumulator::add(const std::vector<Vec3>& unwrapped, const std::
+         CorrelationCurve& s = sums[o.block];
+         s.vacf[lag] += vv / N;
+         s.msd[lag] += dr2 / N;
++        for (int k = 0; k < N_SHEAR; ++k) s.stress[k][lag] += o.shear[k] * shear[k];
+         ++s.count[lag];
+     }
+     ++sample;
+@@ -69,6 +73,7 @@ std::vector<CorrelationCurve> CorrelationAccumulator::curves() const {
+             if (c.count[n] == 0) throw std::runtime_error("CorrelationAccumulator: a lag has no samples");
+             c.vacf[n] /= c.count[n];
+             c.msd[n] /= c.count[n];
++            for (std::vector<double>& s : c.stress) s[n] /= c.count[n];
+         }
+     }
+     return result;
+@@ -104,6 +109,26 @@ double einstein_diffusion(const std::vector<double>& msd, double dt, double t_st
+ }
+ 
+ 
++// ---------------------------------------------------------------- shear viscosity
++
++std::vector<double> mean_stress_acf(const CorrelationCurve& curve) {
++    std::vector<double> C(curve.stress[0].size(), 0.0);
++    for (const std::vector<double>& s : curve.stress)
++        for (std::size_t n = 0; n < C.size(); ++n) C[n] += s[n] / N_SHEAR;
++    return C;
++}
++
++
++std::vector<double> viscosity_integral(const std::vector<double>& acf, double dt, double V, double T) {
++    if (V <= 0.0 || T <= 0.0) throw std::runtime_error("viscosity_integral: V and T must be positive");
++    const double factor = V / (units::KB * T) * units::MPA_S;
++    std::vector<double> eta(acf.size(), 0.0);
++    for (std::size_t n = 1; n < acf.size(); ++n)
++        eta[n] = eta[n - 1] + factor * 0.5 * dt * (acf[n - 1] + acf[n]);
++    return eta;
++}
++
++
+ // ---------------------------------------------------------------- error bars
+ 
+ MeanError mean_and_error(const std::vector<double>& x) {
+diff --git a/src/force.cpp b/src/force.cpp
+index ed62b2a..78de19c 100644
+--- a/src/force.cpp
++++ b/src/force.cpp
+@@ -60,6 +60,7 @@ void compute_forces(System& sys, const LennardJones& lj) {
+     const std::vector<Vec3>& pos = sys.positions;
+     F.assign(N, Vec3{});
+     double U = 0.0, W = 0.0;
++    SymTensor Wt;
+ 
+     for (int i = 0; i < N - 1; ++i) {
+         const Vec3 ri = pos[i];
+@@ -90,10 +91,17 @@ void compute_forces(System& sys, const LennardJones& lj) {
+             F[j] -= fij;                                // Newton's third law
+             U += u;
+             W += f_over_r * r2;                         // r_ij . F_ij
++            Wt.xx += fij.x * d.x;                       // F_ij,a r_ij,b
++            Wt.yy += fij.y * d.y;
++            Wt.zz += fij.z * d.z;
++            Wt.xy += fij.x * d.y;
++            Wt.xz += fij.x * d.z;
++            Wt.yz += fij.y * d.z;
+         }
+         F[i] += Fi;
+     }
+ 
+     sys.potential_energy = U;
+     sys.virial = W;
++    sys.virial_tensor = Wt;
+ }
+\ No newline at end of file
+diff --git a/src/observables.cpp b/src/observables.cpp
+index b50cb6c..46acc21 100644
+--- a/src/observables.cpp
++++ b/src/observables.cpp
+@@ -39,6 +39,26 @@ double temperature(const std::vector<Vec3>& velocities, double mass) {
+ }
+ 
+ 
++SymTensor pressure_tensor(const System& sys) {
++    const double V = sys.L * sys.L * sys.L;
++    SymTensor P = sys.virial_tensor;
++    for (const Vec3& v : sys.velocities) {
++        P.xx += sys.mass * v.x * v.x;
++        P.yy += sys.mass * v.y * v.y;
++        P.zz += sys.mass * v.z * v.z;
++        P.xy += sys.mass * v.x * v.y;
++        P.xz += sys.mass * v.x * v.z;
++        P.yz += sys.mass * v.y * v.z;
++    }
++    return {P.xx / V, P.yy / V, P.zz / V, P.xy / V, P.xz / V, P.yz / V};
++}
++
++
++ShearComponents shear_components(const SymTensor& P) {
++    return {P.xy, P.xz, P.yz, 0.5 * (P.xx - P.yy), 0.5 * (P.yy - P.zz), 0.5 * (P.xx - P.zz)};
++}
++
++
+ // ---------------------------------------------------------------- running averages
+ 
+ void EnergyDrift::start(double E_initial) {
+diff --git a/src/output.cpp b/src/output.cpp
+index 459b90f..36af628 100644
+--- a/src/output.cpp
++++ b/src/output.cpp
+@@ -1,6 +1,8 @@
+ #include "../include/output.h"
++#include <cmath>
+ #include <cstdio>
+ #include <iomanip>
++#include <sstream>
+ #include <stdexcept>
+ 
+ 
+@@ -115,19 +117,105 @@ static void write_transport_title(std::ostream& os, const Params& p, const char*
+ }
+ 
+ 
+-void write_correlation_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks) {
++// Every setting that must agree before runs may be combined. The seed, n_snapshots, n_equil and
++// the analysis windows (fit_start, fit_end, visc_cutoff) are free to differ.
++static std::string run_signature(const Params& p) {
++    std::ostringstream s;
++    s << std::setprecision(10) << "method=" << p.method << " N=" << p.N << " density=" << p.density
++      << " mass=" << p.mass << " sigma=" << p.sigma << " epsilon_K=" << p.epsilon_K << " rc_sigma=" << p.rc_sigma
++      << " lambda_sigma=" << p.lambda_sigma << " T=" << p.T << " nhc=" << p.nhc_M << "/" << p.nhc_tau_steps << "/"
++      << p.nhc_nc << "/" << p.nhc_nsy << " dt=" << p.dt << " nve_steps=" << p.nve_steps
++      << " corr_steps=" << p.corr_steps << " corr_every=" << p.corr_every;
++    if (p.method != "direct") s << " origin_every=" << p.origin_every;
++    if (p.method != "single") s << " snapshot_every=" << p.snapshot_every;
++    else {
++        s << " n_blocks=" << p.n_blocks << " energy_match=" << p.energy_match;
++        if (p.energy_match) s << " energy_tol=" << p.energy_tol;
++    }
++    return s.str();
++}
++
++
++void write_correlation_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks,
++                              const std::vector<unsigned>& seeds) {
+     std::ofstream file = open_output(path);
+-    write_transport_title(file, p, "VACF and MSD of every snapshot/block", blocks.size());
+-    file << "# block      t[ps]  VACF[A^2/ps^2]       MSD[A^2]    origins\n";
+-    char line[128];
++    write_transport_title(file, p, "correlation functions of every snapshot/block", blocks.size());
++    file << "# settings: " << run_signature(p) << "\n# seeds:";
++    for (unsigned seed : seeds) file << ' ' << seed;
++    file << "\n# stress ACFs of xy, xz, yz, (xx-yy)/2, (yy-zz)/2, (xx-zz)/2 in [amu/(A ps^2)]^2\n"
++         << "# block      t[ps]  VACF[A^2/ps^2]       MSD[A^2]    origins"
++            "          C_xy           C_xz           C_yz         C_xxyy         C_yyzz         C_xxzz\n";
++    char line[256];
+     for (std::size_t b = 0; b < blocks.size(); ++b) {
+-        const CorrelationCurve& c = blocks[b].curve;
++        const TransportBlock& B = blocks[b];
++        const CorrelationCurve& c = B.curve;
++        std::snprintf(line, sizeof(line), "#! snapshot %d t_snapshot %.10g E %.12g T_mean %.10g drift %.6g\n",
++                      B.snapshot, B.t_snapshot, B.E, B.T_mean, B.drift);
++        file << line;
+         for (std::size_t n = 0; n < c.vacf.size(); ++n) {
+-            std::snprintf(line, sizeof(line), "%7zu %10.4f %15.8f %14.8f %10ld\n", b, n * p.corr_every * p.dt,
++            std::snprintf(line, sizeof(line), "%7zu %10.4f %15.8f %14.8f %10ld", b, n * p.corr_every * p.dt,
+                           c.vacf[n], c.msd[n], c.count[n]);
+             file << line;
++            for (const std::vector<double>& s : c.stress) {
++                std::snprintf(line, sizeof(line), " %14.7e", s[n]);
++                file << line;
++            }
++            file << '\n';
+         }
+     }
++    file.flush();
++    if (!file) throw std::runtime_error("Failed while writing " + path);
++}
++
++
++std::vector<TransportBlock> read_correlation_blocks(const std::string& path, const Params& p,
++                                                    std::vector<unsigned>& seeds) {
++    std::ifstream file(path);
++    if (!file) throw std::runtime_error("Cannot open " + path);
++    const std::size_t n_points = static_cast<std::size_t>(p.corr_steps / p.corr_every) + 1;
++    const std::string settings_key = "# settings: ", seeds_key = "# seeds:";
++    std::vector<TransportBlock> blocks;
++    bool settings_ok = false;
++    seeds.clear();
++
++    std::string line, word;
++    while (std::getline(file, line)) {
++        if (line.rfind(settings_key, 0) == 0) {
++            if (line.substr(settings_key.size()) != run_signature(p))
++                throw std::runtime_error(path + " was run with different settings:\n  file:  " +
++                                         line.substr(settings_key.size()) + "\n  input: " + run_signature(p));
++            settings_ok = true;
++        } else if (line.rfind(seeds_key, 0) == 0) {
++            std::istringstream row(line.substr(seeds_key.size()));
++            for (unsigned seed; row >> seed;) seeds.push_back(seed);
++        } else if (line.rfind("#!", 0) == 0) {
++            TransportBlock b;
++            std::istringstream row(line.substr(2));
++            if (!(row >> word >> b.snapshot >> word >> b.t_snapshot >> word >> b.E >> word >> b.T_mean >> word >> b.drift))
++                throw std::runtime_error("Bad block header in " + path + ": " + line);
++            blocks.push_back(b);
++        } else if (!line.empty() && line[0] != '#') {
++            std::istringstream row(line);
++            std::size_t b;
++            double t, vacf, msd, s;
++            long count;
++            if (!(row >> b >> t >> vacf >> msd >> count) || b + 1 != blocks.size())
++                throw std::runtime_error("Bad line in " + path + ": " + line);
++            CorrelationCurve& c = blocks.back().curve;
++            c.vacf.push_back(vacf);
++            c.msd.push_back(msd);
++            c.count.push_back(count);
++            for (std::vector<double>& acf : c.stress) {
++                if (!(row >> s)) throw std::runtime_error("Missing stress columns in " + path + ": " + line);
++                acf.push_back(s);
++            }
++        }
++    }
++    if (!settings_ok || seeds.empty() || blocks.empty())
++        throw std::runtime_error(path + " has no settings, seeds or blocks (written before viscosity was added?)");
++    for (const TransportBlock& b : blocks)
++        if (b.curve.vacf.size() != n_points) throw std::runtime_error(path + " is incomplete");
++    return blocks;
+ }
+ 
+ 
+@@ -189,6 +277,60 @@ void write_diffusion(const std::string& path, const Params& p, const std::vector
+ }
+ 
+ 
++void write_viscosity(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks) {
++    std::ofstream file = open_output(path);
++    const double dt = p.corr_every * p.dt, V = std::pow(box_length(p), 3);
++    write_transport_title(file, p, "shear viscosity, Green-Kubo", blocks.size());
++    file << "# C(t) = average of the six shear-stress autocorrelation functions, eqn. (13.3.18)\n"
++         << "# eta(t) = V/(kB T) int_0^t C(t') dt';  the reported value is read at visc_cutoff = " << p.visc_cutoff
++         << " ps\n"
++         << "#   t[ps]  C[amu^2/(A^2 ps^4)]      error       C/C(0)  eta[mPa s]        error\n";
++    std::vector<std::vector<double>> C, eta;
++    for (const TransportBlock& b : blocks) {
++        C.push_back(mean_stress_acf(b.curve));
++        eta.push_back(viscosity_integral(C.back(), dt, V, p.T));
++    }
++    auto at_lag = [](const std::vector<std::vector<double>>& curves, std::size_t n) {
++        std::vector<double> x;
++        for (const std::vector<double>& c : curves) x.push_back(c[n]);
++        return mean_and_error(x);
++    };
++    const double C0 = at_lag(C, 0).mean;
++    char line[160];
++    for (std::size_t n = 0; n < C[0].size(); ++n) {
++        const MeanError c = at_lag(C, n), e = at_lag(eta, n);
++        std::snprintf(line, sizeof(line), "%9.4f %20.8f %12.8f %12.6f %11.6f %12.6f\n", n * dt, c.mean, c.error,
++                      c.mean / C0, e.mean, e.error);
++        file << line;
++    }
++}
++
++
++void write_viscosity_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks) {
++    std::ofstream file = open_output(path);
++    write_transport_title(file, p, "shear viscosity", blocks.size());
++    file << "# integrals to visc_cutoff = " << p.visc_cutoff << " ps, mPa s;  eta = average of the six components\n"
++         << "# block snapshot  <T_kin>[K]         eta          xy          xz          yz   (xx-yy)/2   (yy-zz)/2"
++            "   (xx-zz)/2\n";
++    char line[64];
++    auto print = [&](double x) { std::snprintf(line, sizeof(line), " %11.6f", x); file << line; };
++    for (std::size_t k = 0; k < blocks.size(); ++k) {
++        const TransportBlock& b = blocks[k];
++        std::snprintf(line, sizeof(line), "%7zu %8d %11.4f", k, b.snapshot, b.T_mean);
++        file << line;
++        print(b.eta);
++        for (double e : b.eta_component) print(e);
++        file << '\n';
++    }
++    const MeanError eta = over_blocks(blocks, [](const TransportBlock& b) { return b.eta; });
++    file << "# mean: eta = " << eta.mean << " +- " << eta.error << " mPa s;  components:";
++    for (int k = 0; k < N_SHEAR; ++k) {
++        const MeanError e = over_blocks(blocks, [k](const TransportBlock& b) { return b.eta_component[k]; });
++        file << ' ' << e.mean << " +- " << e.error << (k + 1 < N_SHEAR ? "," : "\n");
++    }
++}
++
++
+ void write_energy_match_header(std::ostream& os, const Params& p, const EnergyStats& stats) {
+     const double unit = 1.0 / (p.N * epsilon_internal(p));
+     os << std::setprecision(8) << "# energy matching: E = K + U, NVT average over " << p.energy_avg_steps << " steps\n"
+diff --git a/src/params.cpp b/src/params.cpp
+index 55bd635..a6f8ae7 100644
+--- a/src/params.cpp
++++ b/src/params.cpp
+@@ -72,6 +72,7 @@ Params read_params(const std::string& filename) {
+         else if (key == "n_blocks")      param >> p.n_blocks;
+         else if (key == "fit_start")     param >> p.fit_start;
+         else if (key == "fit_end")       param >> p.fit_end;
++        else if (key == "visc_cutoff")   param >> p.visc_cutoff;
+         else if (key == "energy_match") {
+             std::string value;
+             param >> value;
+@@ -118,6 +119,8 @@ static void check_transport_params(const Params& p) {
+     require(p.fit_start >= 0 && p.fit_end >= p.fit_start + 2 * p.corr_every * p.dt,
+             "the fit window must satisfy 0 <= fit_start < fit_end and hold several points");
+     require(p.fit_end <= p.corr_steps * p.dt * (1 + 1e-9), "fit_end must be <= corr_steps * dt");
++    require(p.visc_cutoff >= p.corr_every * p.dt && p.visc_cutoff <= p.corr_steps * p.dt * (1 + 1e-9),
++            "visc_cutoff must be between corr_every * dt and corr_steps * dt");
+ 
+     // sampling
+     if (direct) require(p.nve_steps == p.corr_steps, "direct method: nve_steps must equal corr_steps");
+@@ -232,7 +235,8 @@ void print_params(const Params& p, std::ostream& os) {
+            << " ps, origins: ";
+         if (p.method == "direct") os << "t = 0 only";
+         else os << "every " << p.origin_every * p.dt << " ps";
+-        os << "; MSD fit " << p.fit_start << " - " << p.fit_end << " ps\n";
++        os << "; MSD fit " << p.fit_start << " - " << p.fit_end << " ps, viscosity integral to "
++           << p.visc_cutoff << " ps\n";
+         if (p.method == "single") {
+             os << "#   n_blocks = " << p.n_blocks << ", energy_match = " << (p.energy_match ? "on" : "off");
+             if (p.energy_match)
+diff --git a/src/transport.cpp b/src/transport.cpp
+index 5a56cb7..3d90abd 100644
+--- a/src/transport.cpp
++++ b/src/transport.cpp
+@@ -35,10 +35,22 @@ bool energy_matches(double E, const EnergyStats& stats, double tol) {
+ 
+ // ---------------------------------------------------------------- one NVE run
+ 
++void evaluate_block(TransportBlock& block, const Params& p) {
++    const double dt_corr = p.corr_every * p.dt;
++    const double V = std::pow(box_length(p), 3);
++    const std::size_t n_cut = static_cast<std::size_t>(std::lround(p.visc_cutoff / dt_corr));
++
++    block.D_vacf = green_kubo_integral(block.curve.vacf, dt_corr).back();
++    block.D_msd = einstein_diffusion(block.curve.msd, dt_corr, p.fit_start, p.fit_end);
++    block.eta = viscosity_integral(mean_stress_acf(block.curve), dt_corr, V, p.T).at(n_cut);
++    for (int k = 0; k < N_SHEAR; ++k)
++        block.eta_component[k] = viscosity_integral(block.curve.stress[k], dt_corr, V, p.T).at(n_cut);
++}
++
++
+ std::vector<TransportBlock> run_nve(System sys, const LennardJones& lj, const Params& p, int snapshot) {
+     const int n_blocks = (p.method == "single") ? p.n_blocks : 1;
+     const long origin_every = (p.method == "direct") ? 0 : p.origin_every / p.corr_every;
+-    const double dt_corr = p.corr_every * p.dt;
+ 
+     CorrelationAccumulator acc(static_cast<int>(p.corr_steps / p.corr_every), origin_every,
+                                p.nve_steps / p.corr_every, n_blocks);
+@@ -49,7 +61,7 @@ std::vector<TransportBlock> run_nve(System sys, const LennardJones& lj, const Pa
+     std::vector<RunningAverage> T(n_blocks);
+     std::vector<double> drift(n_blocks, 0.0);
+ 
+-    acc.add(unwrapped.positions, sys.velocities);   // t = 0
++    acc.add(unwrapped.positions, sys.velocities, shear_components(pressure_tensor(sys)));   // t = 0
+     for (long s = 1; s <= p.nve_steps; ++s) {
+         integrate_step(sys, lj, p.dt);              // plain velocity Verlet
+         const long b = (s - 1) * n_blocks / p.nve_steps;
+@@ -57,7 +69,7 @@ std::vector<TransportBlock> run_nve(System sys, const LennardJones& lj, const Pa
+         drift[b] = std::max(drift[b], std::abs((conserved_energy(sys) - E0) / E0));
+         if (s % p.corr_every == 0) {
+             unwrapped.update(sys);
+-            acc.add(unwrapped.positions, sys.velocities);
++            acc.add(unwrapped.positions, sys.velocities, shear_components(pressure_tensor(sys)));
+         }
+     }
+ 
+@@ -71,14 +83,68 @@ std::vector<TransportBlock> run_nve(System sys, const LennardJones& lj, const Pa
+         r.T_mean = T[b].mean();
+         r.drift = drift[b];
+         r.curve = curves[b];
+-        r.D_vacf = green_kubo_integral(r.curve.vacf, dt_corr).back();
+-        r.D_msd = einstein_diffusion(r.curve.msd, dt_corr, p.fit_start, p.fit_end);
++        evaluate_block(r, p);
+         blocks.push_back(r);
+     }
+     return blocks;
+ }
+ 
+ 
++// ---------------------------------------------------------------- results
++
++// all result files and the summary on screen; shared by run_transport and combine_runs
++static void report(const Params& p, const std::vector<TransportBlock>& blocks, const std::vector<unsigned>& seeds) {
++    write_correlation_blocks(output_path(p, "corr_blocks.dat"), p, blocks, seeds);
++    write_vacf(output_path(p, "vacf.dat"), p, blocks);
++    write_msd(output_path(p, "msd.dat"), p, blocks);
++    write_diffusion(output_path(p, "diffusion.dat"), p, blocks);
++    write_viscosity(output_path(p, "viscosity.dat"), p, blocks);
++    write_viscosity_blocks(output_path(p, "viscosity_blocks.dat"), p, blocks);
++
++    std::vector<double> D_vacf, D_msd, eta, T;
++    double max_drift = 0.0;
++    for (const TransportBlock& b : blocks) {
++        D_vacf.push_back(b.D_vacf);
++        D_msd.push_back(b.D_msd);
++        eta.push_back(b.eta);
++        T.push_back(b.T_mean);
++        max_drift = std::max(max_drift, b.drift);
++    }
++    const MeanError gk = mean_and_error(D_vacf), ein = mean_and_error(D_msd), visc = mean_and_error(eta),
++                    T_nve = mean_and_error(T);
++    std::printf("# ---- summary (%s, %zu independent estimates)\n", p.method.c_str(), blocks.size());
++    std::printf("#   D (VACF) = %.5f +- %.5f A^2/ps\n", gk.mean, gk.error);
++    std::printf("#   D (MSD)  = %.5f +- %.5f A^2/ps      (1 A^2/ps = 1e-4 cm^2/s)\n", ein.mean, ein.error);
++    std::printf("#   eta      = %.5f +- %.5f mPa s       (integral to %.2f ps)\n", visc.mean, visc.error, p.visc_cutoff);
++    std::printf("#   NVE <T_kin> = %.3f +- %.3f K (target %.1f K), largest NVE energy deviation %.1e\n",
++                T_nve.mean, T_nve.error, p.T, max_drift);
++}
++
++
++std::vector<TransportBlock> combine_runs(const Params& p, const std::vector<std::string>& prefixes) {
++    if (prefixes.empty()) throw std::runtime_error("combine_runs: no runs given");
++    std::vector<TransportBlock> all;
++    std::vector<unsigned> seeds;
++    for (const std::string& prefix : prefixes) {
++        if (prefix == p.output_prefix)
++            throw std::runtime_error("combine_runs: output prefix '" + prefix + "' would overwrite an input");
++        std::vector<unsigned> new_seeds;
++        for (TransportBlock& b : read_correlation_blocks(prefix + "corr_blocks.dat", p, new_seeds)) {
++            evaluate_block(b, p);
++            all.push_back(b);
++        }
++        for (unsigned seed : new_seeds) {
++            if (std::find(seeds.begin(), seeds.end(), seed) != seeds.end())
++                throw std::runtime_error("combine_runs: seed " + std::to_string(seed) +
++                                         " appears twice (the same run would be counted twice)");
++            seeds.push_back(seed);
++        }
++    }
++    report(p, all, seeds);
++    return all;
++}
++
++
+ // ---------------------------------------------------------------- NVT run with NVE branches
+ 
+ std::vector<TransportBlock> run_transport(const Params& p) {
+@@ -156,26 +222,9 @@ std::vector<TransportBlock> run_transport(const Params& p) {
+     }
+ 
+     // ---- results
+-    write_correlation_blocks(output_path(p, "corr_blocks.dat"), p, blocks);
+-    write_vacf(output_path(p, "vacf.dat"), p, blocks);
+-    write_msd(output_path(p, "msd.dat"), p, blocks);
+-    write_diffusion(output_path(p, "diffusion.dat"), p, blocks);
+-
+-    std::vector<double> D_vacf, D_msd, T;
+-    double max_drift = 0.0;
+-    for (const TransportBlock& b : blocks) {
+-        D_vacf.push_back(b.D_vacf);
+-        D_msd.push_back(b.D_msd);
+-        T.push_back(b.T_mean);
+-        max_drift = std::max(max_drift, b.drift);
+-    }
+-    const MeanError gk = mean_and_error(D_vacf), ein = mean_and_error(D_msd), T_nve = mean_and_error(T);
++    report(p, blocks, {p.seed});
+     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+-    std::printf("# ---- summary (%s, %zu independent estimates, %.1f s)\n", p.method.c_str(), blocks.size(), seconds);
+-    std::printf("#   D (VACF) = %.5f +- %.5f A^2/ps\n", gk.mean, gk.error);
+-    std::printf("#   D (MSD)  = %.5f +- %.5f A^2/ps      (1 A^2/ps = 1e-4 cm^2/s)\n", ein.mean, ein.error);
+-    std::printf("#   NVE <T_kin> = %.3f +- %.3f K (target %.1f K), largest NVE energy deviation %.1e\n",
+-                T_nve.mean, T_nve.error, p.T, max_drift);
+     std::printf("#   Delta E of H' over the NVT run (%ld steps): %.3e\n", drift.n, drift.delta_E());
++    std::printf("#   run time %.1f s\n", seconds);
+     return blocks;
+ }
+diff --git a/test/test_correlation.cpp b/test/test_correlation.cpp
+index b548be9..bca8946 100644
+--- a/test/test_correlation.cpp
++++ b/test/test_correlation.cpp
+@@ -47,12 +47,12 @@ int main(int argc, char* argv[]) {
+         const int n = 5000;                       // 50 ps: up to 20 box lengths
+         Unwrapper u(sys);
+         CorrelationAccumulator acc(1000, 7, n, 1);
+-        acc.add(u.positions, sys.velocities);
++        acc.add(u.positions, sys.velocities, ShearComponents{});
+         for (int s = 1; s <= n; ++s) {
+             for (int i = 0; i < 2; ++i) sys.positions[i] += dt * sys.velocities[i];
+             wrap_positions(sys);
+             u.update(sys);
+-            acc.add(u.positions, sys.velocities);
++            acc.add(u.positions, sys.velocities, ShearComponents{});
+         }
+         double err = 0.0;
+         for (int i = 0; i < 2; ++i)
+@@ -79,10 +79,13 @@ int main(int argc, char* argv[]) {
+                 r[s][i] = {normal(rng), normal(rng), normal(rng)};
+                 v[s][i] = {normal(rng), normal(rng), normal(rng)};
+             }
++        std::vector<ShearComponents> P(n + 1);
++        for (ShearComponents& x : P)
++            for (double& y : x) y = normal(rng);
+         for (int every : {0, 1, 7}) {
+             for (int blocks : {1, 4}) {
+                 CorrelationAccumulator acc(lags, every, n, every == 0 ? 1 : blocks);
+-                for (int s = 0; s <= n; ++s) acc.add(r[s], v[s]);
++                for (int s = 0; s <= n; ++s) acc.add(r[s], v[s], P[s]);
+                 const std::vector<CorrelationCurve> c = acc.curves();
+                 const int nb = static_cast<int>(c.size()), len = n / nb;
+                 double err = 0.0;
+@@ -90,6 +93,7 @@ int main(int argc, char* argv[]) {
+                 for (int b = 0; b < nb; ++b)
+                     for (int k = 0; k <= lags; ++k) {
+                         double vv = 0.0, rr = 0.0;
++                        ShearComponents pp{};
+                         long m = 0;
+                         for (int s = b * len; s < (b + 1) * len && s + k <= n; ++s) {
+                             if (every == 0 ? s != 0 : s % every != 0) continue;
+@@ -97,9 +101,12 @@ int main(int argc, char* argv[]) {
+                                 vv += dot(v[s][i], v[s + k][i]) / N;
+                                 rr += magnitude_squared(r[s + k][i] - r[s][i]) / N;
+                             }
++                            for (int a = 0; a < N_SHEAR; ++a) pp[a] += P[s][a] * P[s + k][a];
+                             ++m;
+                         }
+                         err = std::max({err, std::abs(c[b].vacf[k] - vv / m), std::abs(c[b].msd[k] - rr / m)});
++                        for (int a = 0; a < N_SHEAR; ++a)
++                            err = std::max(err, std::abs(c[b].stress[a][k] - pp[a] / m));
+                         counts = counts && c[b].count[k] == m;
+                     }
+                 check(err < 1e-12 && counts, "origin every " + std::to_string(every) + " samples, " +
+diff --git a/test/test_transport.cpp b/test/test_transport.cpp
+index bb129aa..5e9053a 100644
+--- a/test/test_transport.cpp
++++ b/test/test_transport.cpp
+@@ -48,6 +48,7 @@ static Params small_params(const std::string& method, unsigned seed) {
+     p.origin_every = 20;
+     p.fit_start = 0.5;
+     p.fit_end = 1.0;
++    p.visc_cutoff = 0.6;
+     p.energy_avg_steps = 2000;
+     p.energy_check_every = 10;
+     return p;
+@@ -61,7 +62,8 @@ static std::string slurp(const std::string& path) {
+ }
+ 
+ static void clean_up() {
+-    for (const char* f : {"thermo_equil", "thermo_nvt", "corr_blocks", "vacf", "msd", "diffusion", "energy_match"})
++    for (const char* f : {"thermo_equil", "thermo_nvt", "corr_blocks", "vacf", "msd", "diffusion", "viscosity",
++                          "viscosity_blocks", "energy_match"})
+         std::remove((std::string("test_transport_") + f + ".dat").c_str());
+ }
+ 
+diff --git a/test/test_viscosity.cpp b/test/test_viscosity.cpp
+new file mode 100644
+index 0000000..7c4544e
+--- /dev/null
++++ b/test/test_viscosity.cpp
+@@ -0,0 +1,231 @@
++// Validation of the shear viscosity: virial and pressure tensors, Green-Kubo integral, combining runs.
++// Writes test_visc_*.dat in the current directory and removes them.
++// Build: g++ -std=c++17 -O2 -Wall -Wextra -o bin/test_viscosity test/test_viscosity.cpp src/transport.cpp src/correlation.cpp src/output.cpp src/observables.cpp src/integrator.cpp src/thermostat.cpp src/force.cpp src/system.cpp src/params.cpp src/init.cpp
++// Run:   ./bin/test_viscosity [seed]
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <iostream>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <vector>
++#include "../include/integrator.h"
++#include "../include/observables.h"
++#include "../include/transport.h"
++#include "../include/units.h"
++
++
++// ---------------------------------------------------------------- tiny test harness
++static int n_pass = 0, n_fail = 0;
++
++static void check(bool ok, const std::string& what) {
++    std::cout << (ok ? "  [PASS] " : "  [FAIL] ") << what << "\n";
++    (ok ? n_pass : n_fail)++;
++}
++
++template <class F>
++static bool throws(F f) {
++    try { f(); } catch (const std::runtime_error&) { return true; }
++    return false;
++}
++
++// ---------------------------------------------------------------- helpers
++
++static double largest(const SymTensor& t) {
++    return std::max({std::abs(t.xx), std::abs(t.yy), std::abs(t.zz), std::abs(t.xy), std::abs(t.xz), std::abs(t.yz)});
++}
++
++static SymTensor minus(const SymTensor& a, const SymTensor& b) {
++    return {a.xx - b.xx, a.yy - b.yy, a.zz - b.zz, a.xy - b.xy, a.xz - b.xz, a.yz - b.yz};
++}
++
++// short N = 108 transport run
++static Params small_params(const std::string& method, const std::string& prefix, unsigned seed) {
++    Params p;
++    p.mode = "transport";
++    p.method = method;
++    p.output_prefix = prefix;
++    p.seed = seed;
++    p.N = 108;
++    p.n_equil = 500;
++    p.n_snapshots = (method == "single") ? 1 : 3;
++    p.snapshot_every = 100;
++    p.corr_steps = 200;
++    p.nve_steps = (method == "direct") ? 200 : (method == "single") ? 2000 : 600;
++    p.origin_every = 20;
++    p.fit_start = 0.5;
++    p.fit_end = 1.0;
++    p.visc_cutoff = 0.6;
++    p.energy_avg_steps = 1000;
++    p.energy_check_every = 10;
++    return p;
++}
++
++static void clean_up() {
++    for (const char* run : {"a_", "b_", "all_", "s_", "s2_"})
++        for (const char* f : {"thermo_equil", "thermo_nvt", "corr_blocks", "vacf", "msd", "diffusion", "viscosity",
++                              "viscosity_blocks", "energy_match"})
++            std::remove((std::string("test_visc_") + run + f + ".dat").c_str());
++}
++
++static bool same_results(const TransportBlock& a, const TransportBlock& b, double tol) {
++    bool ok = a.snapshot == b.snapshot && std::abs(a.T_mean - b.T_mean) < tol && std::abs(a.D_vacf - b.D_vacf) < tol &&
++              std::abs(a.D_msd - b.D_msd) < tol && std::abs(a.eta - b.eta) < tol && a.curve.count == b.curve.count;
++    for (int k = 0; k < N_SHEAR; ++k) ok = ok && std::abs(a.eta_component[k] - b.eta_component[k]) < tol;
++    return ok;
++}
++
++
++int main(int argc, char* argv[]) {
++    const unsigned seed = (argc > 1) ? static_cast<unsigned>(std::stoul(argv[1])) : 42u;
++    std::mt19937_64 rng(seed);
++
++    // a thermalized N = 108 liquid
++    const Params p = small_params("combined", "test_visc_a_", seed);
++    const LennardJones lj(p);
++    System liquid = make_system(p, rng);
++    NoseHooverChain nhc(p, liquid.n_dof);
++    compute_forces(liquid, lj);
++    for (int s = 0; s < 1000; ++s) integrate_step(liquid, lj, nhc, p.dt);
++
++    std::cout << "\n=== Virial tensor ===\n";
++    {
++        const SymTensor W = liquid.virial_tensor;
++        check(std::abs(W.trace() - liquid.virial) < 1e-10 * largest(W), "liquid: trace = scalar virial");
++
++        // same tensor from the independent pair_dudr, with both off-diagonal orders
++        SymTensor ref;
++        double yx = 0.0;
++        for (int i = 0; i < p.N; ++i)
++            for (int j = i + 1; j < p.N; ++j) {
++                const Vec3 d = minimum_image(liquid.positions[i] - liquid.positions[j], liquid.L);
++                const Vec3 f = (-lj.pair_dudr(magnitude(d)) / magnitude(d)) * d;
++                ref.xx += f.x * d.x; ref.yy += f.y * d.y; ref.zz += f.z * d.z;
++                ref.xy += f.x * d.y; ref.xz += f.x * d.z; ref.yz += f.y * d.z;
++                yx += f.y * d.x;
++            }
++        check(largest(minus(W, ref)) < 1e-9 * largest(W), "liquid: equals an independent sum of -u'(r) r_a r_b / r");
++        check(std::abs(W.xy - yx) < 1e-9 * largest(W), "liquid: symmetric (W_xy = W_yx)");
++
++        // moving everything through the periodic boundary changes nothing
++        System shifted = liquid;
++        for (Vec3& r : shifted.positions) r += Vec3{0.37 * liquid.L, 0.61 * liquid.L, 0.83 * liquid.L};
++        wrap_positions(shifted);
++        compute_forces(shifted, lj);
++        check(largest(minus(W, shifted.virial_tensor)) < 1e-8 * largest(W), "liquid: unchanged by a shift across the boundaries");
++
++        // definition: W_ab = -dU/d(strain_ab) for a cluster far from the boundaries, r_a -> r_a + h r_b.
++        // One pair sits inside the switching shell, so a missing u S' term would show up.
++        System c = liquid;
++        const double L = c.L, s = lj.sigma, shell = lj.rc - 0.5 * lj.lambda;
++        const Vec3 o{0.5 * L, 0.5 * L, 0.5 * L}, n = Vec3{1.0, 2.0, 2.0} / 3.0;
++        c.positions = {o, o + shell * n, o + s * Vec3{0.8, -0.7, 0.2}, o + s * Vec3{-0.3, 0.6, 0.9}};
++        c.velocities.assign(4, Vec3{});
++        c.N = 4;
++        compute_forces(c, lj);
++        auto U_strained = [&](int a, int b, double h) {
++            System t = c;
++            for (Vec3& r : t.positions) {
++                const Vec3 d = r - o;
++                const double from[3] = {d.x, d.y, d.z};
++                double* to[3] = {&r.x, &r.y, &r.z};
++                *to[a] += h * from[b];
++            }
++            compute_forces(t, lj);
++            return t.potential_energy;
++        };
++        const double h = 1e-6;
++        auto fd = [&](int a, int b) { return -(U_strained(a, b, h) - U_strained(a, b, -h)) / (2.0 * h); };
++        const SymTensor num{fd(0, 0), fd(1, 1), fd(2, 2), fd(0, 1), fd(0, 2), fd(1, 2)};
++        check(largest(minus(c.virial_tensor, num)) < 1e-6 * largest(num), "cluster: W_ab = -dU/d(strain_ab), all six components");
++    }
++
++    std::cout << "\n=== Pressure tensor and shear components ===\n";
++    {
++        const double V = std::pow(liquid.L, 3);
++        const SymTensor P = pressure_tensor(liquid);
++        const double twoK = 2.0 * kinetic_energy(liquid.velocities, liquid.mass);
++        check(std::abs(P.trace() * V - (twoK + liquid.virial)) < 1e-10 * twoK, "trace(P) V = 2 K + W");
++
++        // two particles, no virial: P_ab = m sum v_a v_b / V by hand
++        System gas;
++        gas.N = 2; gas.mass = 2.0; gas.L = 2.0;
++        gas.velocities = {{1.0, 2.0, 3.0}, {-1.0, 0.0, 4.0}};
++        const SymTensor K = pressure_tensor(gas);
++        check(largest(minus(K, {0.5, 1.0, 6.25, 0.5, -0.25, 1.5})) < 1e-14, "kinetic part of two particles, by hand");
++
++        const ShearComponents c = shear_components({1.0, 4.0, 10.0, 0.1, 0.2, 0.3});
++        const ShearComponents want = {0.1, 0.2, 0.3, -1.5, -3.0, -4.5};
++        double err = 0.0;
++        for (int k = 0; k < N_SHEAR; ++k) err = std::max(err, std::abs(c[k] - want[k]));
++        check(err < 1e-14, "six shear components and their order");
++
++        // rotating by 45 degrees about z turns P_xy into (P_xx - P_yy)/2: why the factor 1/2 is right
++        System turned = gas;
++        const double q = std::sqrt(0.5);
++        for (Vec3& v : turned.velocities) v = Vec3{q * (v.x + v.y), q * (v.y - v.x), v.z};
++        check(std::abs(shear_components(pressure_tensor(turned))[3] - K.xy) < 1e-14, "(P_xx - P_yy)/2 = P_xy seen from axes at 45 degrees");
++    }
++
++    std::cout << "\n=== Green-Kubo integral ===\n";
++    {
++        // C(t) = C0 exp(-t/tau): eta = V C0 tau / (kB T). Chosen so that eta = 1 mPa s in SI.
++        const double V = 43200.0, T = 100.0, tau = 0.25, dt = 0.02;
++        const double kT_SI = 1.380649e-23 * T, V_SI = V * 1e-30, tau_SI = tau * 1e-12;
++        const double C0_SI = 1e-3 * kT_SI / (V_SI * tau_SI);                        // Pa^2
++        const double pressure_unit = 1.66053906660e-27 / (1e-10 * 1e-24);           // amu/(A ps^2) in Pa
++        std::vector<double> C;
++        for (int k = 0; k <= 250; ++k) C.push_back(C0_SI / (pressure_unit * pressure_unit) * std::exp(-k * dt / tau));
++        const std::vector<double> eta = viscosity_integral(C, dt, V, T);
++        check(eta[0] == 0.0 && std::abs(eta.back() - 1.0) < 1e-3, "exponential decay: 1 mPa s, checked through SI units");
++
++        CorrelationCurve curve;
++        for (int k = 0; k < N_SHEAR; ++k) curve.stress[k] = {1.0 * k, 2.0 * k};
++        const std::vector<double> m = mean_stress_acf(curve);
++        check(std::abs(m[0] - 2.5) < 1e-14 && std::abs(m[1] - 5.0) < 1e-14, "average over the six components");
++    }
++
++    std::cout << "\n=== Runs and combining them ===\n";
++    {
++        const std::vector<TransportBlock> a = run_transport(small_params("direct", "test_visc_a_", seed));
++        const std::vector<TransportBlock> b = run_transport(small_params("direct", "test_visc_b_", seed + 1000));
++
++        double err = 0.0;
++        for (const TransportBlock& x : a) {
++            double mean = 0.0;
++            for (double e : x.eta_component) mean += e / N_SHEAR;
++            err = std::max(err, std::abs(mean - x.eta));
++        }
++        check(err < 1e-12, "eta = mean of the six separately integrated components");
++
++        const Params all = small_params("direct", "test_visc_all_", 0);
++        const std::vector<TransportBlock> ab = combine_runs(all, {"test_visc_a_", "test_visc_b_"});
++        bool same = ab.size() == a.size() + b.size();
++        for (std::size_t k = 0; same && k < ab.size(); ++k)
++            same = same_results(ab[k], k < a.size() ? a[k] : b[k - a.size()], 1e-6);
++        check(same, "two direct jobs combined = the blocks of both, D and eta unchanged");
++
++        const std::vector<TransportBlock> s = run_transport(small_params("single", "test_visc_s_", seed));
++        const std::vector<TransportBlock> s2 = combine_runs(small_params("single", "test_visc_s2_", 0), {"test_visc_s_"});
++        same = s.size() == s2.size();
++        for (std::size_t k = 0; same && k < s.size(); ++k) same = same_results(s[k], s2[k], 1e-6);
++        check(same, "one single-method job survives writing and reading");
++
++        check(throws([&] { combine_runs(all, {"test_visc_a_", "test_visc_a_"}); }), "same seed twice rejected");
++        check(throws([&] { combine_runs(all, {"test_visc_a_", "test_visc_s_"}); }), "different methods rejected");
++        Params hot = all;
++        hot.T = 101.0;
++        check(throws([&] { combine_runs(hot, {"test_visc_a_"}); }), "different temperature rejected");
++        check(throws([&] { combine_runs(all, {"test_visc_missing_"}); }), "missing run rejected");
++        check(throws([&] { combine_runs(small_params("direct", "test_visc_a_", 0), {"test_visc_a_"}); }), "output onto an input rejected");
++        Params bad = all;
++        bad.visc_cutoff = 1.5;
++        check(throws([&] { check_params(bad); }), "visc_cutoff beyond corr_steps rejected");
++    }
++
++    clean_up();
++    std::cout << "\n" << n_pass << " passed, " << n_fail << " failed\n";
++    return n_fail == 0 ? 0 : 1;
++}

@@ -20,4 +20,8 @@ constexpr double KB = 0.8314462621026538;
 
 constexpr double PI = 3.14159265358979323846;
 
+// 1 amu / (A ps) in mPa s  (viscosity)
+//   = 1.66053906660e-27 kg / (1e-10 m * 1e-12 s) * 1e3 mPa/Pa
+constexpr double MPA_S = 0.0166053906660;
+
 }  // namespace units

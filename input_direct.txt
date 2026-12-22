@@ -1,4 +1,4 @@
-# Diffusion constant, direct method: many short NVE runs, one time origin each
+# Diffusion constant and shear viscosity, direct method: many short NVE runs, one time origin each
 # Units: Angstrom, amu, K, ps. Potential lengths are in units of sigma.
 mode           transport
 method         direct
@@ -37,3 +37,4 @@ corr_steps     1000     # longest correlation time (5 ps)
 corr_every     4        # one point every 0.02 ps
 fit_start      2.0      # MSD fit window, ps
 fit_end        5.0
+visc_cutoff    2.0      # upper limit of the viscosity integral, ps

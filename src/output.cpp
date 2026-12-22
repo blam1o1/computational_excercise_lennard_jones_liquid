@@ -1,6 +1,8 @@
 #include "../include/output.h"
+#include <cmath>
 #include <cstdio>
 #include <iomanip>
+#include <sstream>
 #include <stdexcept>
 
 
@@ -115,19 +117,105 @@ static void write_transport_title(std::ostream& os, const Params& p, const char*
 }
 
 
-void write_correlation_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks) {
+// Every setting that must agree before runs may be combined. The seed, n_snapshots, n_equil and
+// the analysis windows (fit_start, fit_end, visc_cutoff) are free to differ.
+static std::string run_signature(const Params& p) {
+    std::ostringstream s;
+    s << std::setprecision(10) << "method=" << p.method << " N=" << p.N << " density=" << p.density
+      << " mass=" << p.mass << " sigma=" << p.sigma << " epsilon_K=" << p.epsilon_K << " rc_sigma=" << p.rc_sigma
+      << " lambda_sigma=" << p.lambda_sigma << " T=" << p.T << " nhc=" << p.nhc_M << "/" << p.nhc_tau_steps << "/"
+      << p.nhc_nc << "/" << p.nhc_nsy << " dt=" << p.dt << " nve_steps=" << p.nve_steps
+      << " corr_steps=" << p.corr_steps << " corr_every=" << p.corr_every;
+    if (p.method != "direct") s << " origin_every=" << p.origin_every;
+    if (p.method != "single") s << " snapshot_every=" << p.snapshot_every;
+    else {
+        s << " n_blocks=" << p.n_blocks << " energy_match=" << p.energy_match;
+        if (p.energy_match) s << " energy_tol=" << p.energy_tol;
+    }
+    return s.str();
+}
+
+
+void write_correlation_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks,
+                              const std::vector<unsigned>& seeds) {
     std::ofstream file = open_output(path);
-    write_transport_title(file, p, "VACF and MSD of every snapshot/block", blocks.size());
-    file << "# block      t[ps]  VACF[A^2/ps^2]       MSD[A^2]    origins\n";
-    char line[128];
+    write_transport_title(file, p, "correlation functions of every snapshot/block", blocks.size());
+    file << "# settings: " << run_signature(p) << "\n# seeds:";
+    for (unsigned seed : seeds) file << ' ' << seed;
+    file << "\n# stress ACFs of xy, xz, yz, (xx-yy)/2, (yy-zz)/2, (xx-zz)/2 in [amu/(A ps^2)]^2\n"
+         << "# block      t[ps]  VACF[A^2/ps^2]       MSD[A^2]    origins"
+            "          C_xy           C_xz           C_yz         C_xxyy         C_yyzz         C_xxzz\n";
+    char line[256];
     for (std::size_t b = 0; b < blocks.size(); ++b) {
-        const CorrelationCurve& c = blocks[b].curve;
+        const TransportBlock& B = blocks[b];
+        const CorrelationCurve& c = B.curve;
+        std::snprintf(line, sizeof(line), "#! snapshot %d t_snapshot %.10g E %.12g T_mean %.10g drift %.6g\n",
+                      B.snapshot, B.t_snapshot, B.E, B.T_mean, B.drift);
+        file << line;
         for (std::size_t n = 0; n < c.vacf.size(); ++n) {
-            std::snprintf(line, sizeof(line), "%7zu %10.4f %15.8f %14.8f %10ld\n", b, n * p.corr_every * p.dt,
+            std::snprintf(line, sizeof(line), "%7zu %10.4f %15.8f %14.8f %10ld", b, n * p.corr_every * p.dt,
                           c.vacf[n], c.msd[n], c.count[n]);
             file << line;
+            for (const std::vector<double>& s : c.stress) {
+                std::snprintf(line, sizeof(line), " %14.7e", s[n]);
+                file << line;
+            }
+            file << '\n';
         }
     }
+    file.flush();
+    if (!file) throw std::runtime_error("Failed while writing " + path);
+}
+
+
+std::vector<TransportBlock> read_correlation_blocks(const std::string& path, const Params& p,
+                                                    std::vector<unsigned>& seeds) {
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error("Cannot open " + path);
+    const std::size_t n_points = static_cast<std::size_t>(p.corr_steps / p.corr_every) + 1;
+    const std::string settings_key = "# settings: ", seeds_key = "# seeds:";
+    std::vector<TransportBlock> blocks;
+    bool settings_ok = false;
+    seeds.clear();
+
+    std::string line, word;
+    while (std::getline(file, line)) {
+        if (line.rfind(settings_key, 0) == 0) {
+            if (line.substr(settings_key.size()) != run_signature(p))
+                throw std::runtime_error(path + " was run with different settings:\n  file:  " +
+                                         line.substr(settings_key.size()) + "\n  input: " + run_signature(p));
+            settings_ok = true;
+        } else if (line.rfind(seeds_key, 0) == 0) {
+            std::istringstream row(line.substr(seeds_key.size()));
+            for (unsigned seed; row >> seed;) seeds.push_back(seed);
+        } else if (line.rfind("#!", 0) == 0) {
+            TransportBlock b;
+            std::istringstream row(line.substr(2));
+            if (!(row >> word >> b.snapshot >> word >> b.t_snapshot >> word >> b.E >> word >> b.T_mean >> word >> b.drift))
+                throw std::runtime_error("Bad block header in " + path + ": " + line);
+            blocks.push_back(b);
+        } else if (!line.empty() && line[0] != '#') {
+            std::istringstream row(line);
+            std::size_t b;
+            double t, vacf, msd, s;
+            long count;
+            if (!(row >> b >> t >> vacf >> msd >> count) || b + 1 != blocks.size())
+                throw std::runtime_error("Bad line in " + path + ": " + line);
+            CorrelationCurve& c = blocks.back().curve;
+            c.vacf.push_back(vacf);
+            c.msd.push_back(msd);
+            c.count.push_back(count);
+            for (std::vector<double>& acf : c.stress) {
+                if (!(row >> s)) throw std::runtime_error("Missing stress columns in " + path + ": " + line);
+                acf.push_back(s);
+            }
+        }
+    }
+    if (!settings_ok || seeds.empty() || blocks.empty())
+        throw std::runtime_error(path + " has no settings, seeds or blocks (written before viscosity was added?)");
+    for (const TransportBlock& b : blocks)
+        if (b.curve.vacf.size() != n_points) throw std::runtime_error(path + " is incomplete");
+    return blocks;
 }
 
 
@@ -186,6 +274,60 @@ void write_diffusion(const std::string& path, const Params& p, const std::vector
     std::snprintf(line, sizeof(line), "# mean: <T_kin> = %.4f +- %.4f K, D_VACF = %.6f +- %.6f, D_MSD = %.6f +- %.6f A^2/ps\n",
                   T.mean, T.error, gk.mean, gk.error, ein.mean, ein.error);
     file << line;
+}
+
+
+void write_viscosity(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks) {
+    std::ofstream file = open_output(path);
+    const double dt = p.corr_every * p.dt, V = std::pow(box_length(p), 3);
+    write_transport_title(file, p, "shear viscosity, Green-Kubo", blocks.size());
+    file << "# C(t) = average of the six shear-stress autocorrelation functions, eqn. (13.3.18)\n"
+         << "# eta(t) = V/(kB T) int_0^t C(t') dt';  the reported value is read at visc_cutoff = " << p.visc_cutoff
+         << " ps\n"
+         << "#   t[ps]  C[amu^2/(A^2 ps^4)]      error       C/C(0)  eta[mPa s]        error\n";
+    std::vector<std::vector<double>> C, eta;
+    for (const TransportBlock& b : blocks) {
+        C.push_back(mean_stress_acf(b.curve));
+        eta.push_back(viscosity_integral(C.back(), dt, V, p.T));
+    }
+    auto at_lag = [](const std::vector<std::vector<double>>& curves, std::size_t n) {
+        std::vector<double> x;
+        for (const std::vector<double>& c : curves) x.push_back(c[n]);
+        return mean_and_error(x);
+    };
+    const double C0 = at_lag(C, 0).mean;
+    char line[160];
+    for (std::size_t n = 0; n < C[0].size(); ++n) {
+        const MeanError c = at_lag(C, n), e = at_lag(eta, n);
+        std::snprintf(line, sizeof(line), "%9.4f %20.8f %12.8f %12.6f %11.6f %12.6f\n", n * dt, c.mean, c.error,
+                      c.mean / C0, e.mean, e.error);
+        file << line;
+    }
+}
+
+
+void write_viscosity_blocks(const std::string& path, const Params& p, const std::vector<TransportBlock>& blocks) {
+    std::ofstream file = open_output(path);
+    write_transport_title(file, p, "shear viscosity", blocks.size());
+    file << "# integrals to visc_cutoff = " << p.visc_cutoff << " ps, mPa s;  eta = average of the six components\n"
+         << "# block snapshot  <T_kin>[K]         eta          xy          xz          yz   (xx-yy)/2   (yy-zz)/2"
+            "   (xx-zz)/2\n";
+    char line[64];
+    auto print = [&](double x) { std::snprintf(line, sizeof(line), " %11.6f", x); file << line; };
+    for (std::size_t k = 0; k < blocks.size(); ++k) {
+        const TransportBlock& b = blocks[k];
+        std::snprintf(line, sizeof(line), "%7zu %8d %11.4f", k, b.snapshot, b.T_mean);
+        file << line;
+        print(b.eta);
+        for (double e : b.eta_component) print(e);
+        file << '\n';
+    }
+    const MeanError eta = over_blocks(blocks, [](const TransportBlock& b) { return b.eta; });
+    file << "# mean: eta = " << eta.mean << " +- " << eta.error << " mPa s;  components:";
+    for (int k = 0; k < N_SHEAR; ++k) {
+        const MeanError e = over_blocks(blocks, [k](const TransportBlock& b) { return b.eta_component[k]; });
+        file << ' ' << e.mean << " +- " << e.error << (k + 1 < N_SHEAR ? "," : "\n");
+    }
 }
 
 

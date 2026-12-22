@@ -72,6 +72,7 @@ Params read_params(const std::string& filename) {
         else if (key == "n_blocks")      param >> p.n_blocks;
         else if (key == "fit_start")     param >> p.fit_start;
         else if (key == "fit_end")       param >> p.fit_end;
+        else if (key == "visc_cutoff")   param >> p.visc_cutoff;
         else if (key == "energy_match") {
             std::string value;
             param >> value;
@@ -118,6 +119,8 @@ static void check_transport_params(const Params& p) {
     require(p.fit_start >= 0 && p.fit_end >= p.fit_start + 2 * p.corr_every * p.dt,
             "the fit window must satisfy 0 <= fit_start < fit_end and hold several points");
     require(p.fit_end <= p.corr_steps * p.dt * (1 + 1e-9), "fit_end must be <= corr_steps * dt");
+    require(p.visc_cutoff >= p.corr_every * p.dt && p.visc_cutoff <= p.corr_steps * p.dt * (1 + 1e-9),
+            "visc_cutoff must be between corr_every * dt and corr_steps * dt");
 
     // sampling
     if (direct) require(p.nve_steps == p.corr_steps, "direct method: nve_steps must equal corr_steps");
@@ -232,7 +235,8 @@ void print_params(const Params& p, std::ostream& os) {
            << " ps, origins: ";
         if (p.method == "direct") os << "t = 0 only";
         else os << "every " << p.origin_every * p.dt << " ps";
-        os << "; MSD fit " << p.fit_start << " - " << p.fit_end << " ps\n";
+        os << "; MSD fit " << p.fit_start << " - " << p.fit_end << " ps, viscosity integral to "
+           << p.visc_cutoff << " ps\n";
         if (p.method == "single") {
             os << "#   n_blocks = " << p.n_blocks << ", energy_match = " << (p.energy_match ? "on" : "off");
             if (p.energy_match)

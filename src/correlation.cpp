@@ -1,4 +1,5 @@
 #include "../include/correlation.h"
+#include "../include/units.h"
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -15,7 +16,7 @@ void Unwrapper::update(const System& sys) {
 }
 
 
-// ---------------------------------------------------------------- VACF and MSD
+// ---------------------------------------------------------------- correlation functions
 
 CorrelationAccumulator::CorrelationAccumulator(int n_lags_, long origin_every_, long n_samples_, int n_blocks)
     : n_lags(n_lags_), origin_every(origin_every_), n_samples(n_samples_) {
@@ -26,12 +27,14 @@ CorrelationAccumulator::CorrelationAccumulator(int n_lags_, long origin_every_, 
     CorrelationCurve zero;
     zero.vacf.assign(n_lags + 1, 0.0);
     zero.msd.assign(n_lags + 1, 0.0);
+    for (std::vector<double>& s : zero.stress) s.assign(n_lags + 1, 0.0);
     zero.count.assign(n_lags + 1, 0);
     sums.assign(n_blocks, zero);
 }
 
 
-void CorrelationAccumulator::add(const std::vector<Vec3>& unwrapped, const std::vector<Vec3>& velocities) {
+void CorrelationAccumulator::add(const std::vector<Vec3>& unwrapped, const std::vector<Vec3>& velocities,
+                                 const ShearComponents& shear) {
     if (sample > n_samples) throw std::runtime_error("CorrelationAccumulator::add: more samples than announced");
 
     // drop the origin that is now too old
@@ -41,7 +44,7 @@ void CorrelationAccumulator::add(const std::vector<Vec3>& unwrapped, const std::
     const bool is_origin = (origin_every == 0) ? sample == 0 : sample % origin_every == 0 && sample < n_samples;
     if (is_origin) {
         const int block = static_cast<int>(sample * static_cast<long>(sums.size()) / n_samples);
-        origins.push_back({sample, block, unwrapped, velocities});
+        origins.push_back({sample, block, unwrapped, velocities, shear});
     }
 
     // correlate the current sample with every live origin
@@ -56,6 +59,7 @@ void CorrelationAccumulator::add(const std::vector<Vec3>& unwrapped, const std::
         CorrelationCurve& s = sums[o.block];
         s.vacf[lag] += vv / N;
         s.msd[lag] += dr2 / N;
+        for (int k = 0; k < N_SHEAR; ++k) s.stress[k][lag] += o.shear[k] * shear[k];
         ++s.count[lag];
     }
     ++sample;
@@ -69,6 +73,7 @@ std::vector<CorrelationCurve> CorrelationAccumulator::curves() const {
             if (c.count[n] == 0) throw std::runtime_error("CorrelationAccumulator: a lag has no samples");
             c.vacf[n] /= c.count[n];
             c.msd[n] /= c.count[n];
+            for (std::vector<double>& s : c.stress) s[n] /= c.count[n];
         }
     }
     return result;
@@ -101,6 +106,26 @@ double einstein_diffusion(const std::vector<double>& msd, double dt, double t_st
         s_ty += t * (msd[k] - y_sum / n);
     }
     return s_ty / s_tt / 6.0;
+}
+
+
+// ---------------------------------------------------------------- shear viscosity
+
+std::vector<double> mean_stress_acf(const CorrelationCurve& curve) {
+    std::vector<double> C(curve.stress[0].size(), 0.0);
+    for (const std::vector<double>& s : curve.stress)
+        for (std::size_t n = 0; n < C.size(); ++n) C[n] += s[n] / N_SHEAR;
+    return C;
+}
+
+
+std::vector<double> viscosity_integral(const std::vector<double>& acf, double dt, double V, double T) {
+    if (V <= 0.0 || T <= 0.0) throw std::runtime_error("viscosity_integral: V and T must be positive");
+    const double factor = V / (units::KB * T) * units::MPA_S;
+    std::vector<double> eta(acf.size(), 0.0);
+    for (std::size_t n = 1; n < acf.size(); ++n)
+        eta[n] = eta[n - 1] + factor * 0.5 * dt * (acf[n - 1] + acf[n]);
+    return eta;
 }
 
 

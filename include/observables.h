@@ -4,6 +4,7 @@
 // Calculations only: writing them to files lives in output.h.
 
 #pragma once
+#include <array>
 #include <cstddef>
 #include <vector>
 #include "vec3.h"
@@ -27,6 +28,16 @@ double kinetic_energy(const std::vector<Vec3>& velocities, double mass);
 
 // T_kin = 2K / ((3N - 3) * kB)    [K]
 double temperature(const std::vector<Vec3>& velocities, double mass);
+
+// P_ab = (1/V) [sum_i m v_i,a v_i,b + sum_{i<j} F_ij,a r_ij,b]    [amu / (A ps^2)]
+// Uses sys.virial_tensor, so the forces must be current (true after every integration step).
+SymTensor pressure_tensor(const System& sys);
+
+// The six components averaged in the Green-Kubo viscosity, eqn. (13.3.18), in this order:
+//   P_xy, P_xz, P_yz, (P_xx - P_yy)/2, (P_yy - P_zz)/2, (P_xx - P_zz)/2
+constexpr int N_SHEAR = 6;
+using ShearComponents = std::array<double, N_SHEAR>;
+ShearComponents shear_components(const SymTensor& P);
 
 
 // ---------------------------------------------------------------- running averages

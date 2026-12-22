@@ -35,10 +35,22 @@ bool energy_matches(double E, const EnergyStats& stats, double tol) {
 
 // ---------------------------------------------------------------- one NVE run
 
+void evaluate_block(TransportBlock& block, const Params& p) {
+    const double dt_corr = p.corr_every * p.dt;
+    const double V = std::pow(box_length(p), 3);
+    const std::size_t n_cut = static_cast<std::size_t>(std::lround(p.visc_cutoff / dt_corr));
+
+    block.D_vacf = green_kubo_integral(block.curve.vacf, dt_corr).back();
+    block.D_msd = einstein_diffusion(block.curve.msd, dt_corr, p.fit_start, p.fit_end);
+    block.eta = viscosity_integral(mean_stress_acf(block.curve), dt_corr, V, p.T).at(n_cut);
+    for (int k = 0; k < N_SHEAR; ++k)
+        block.eta_component[k] = viscosity_integral(block.curve.stress[k], dt_corr, V, p.T).at(n_cut);
+}
+
+
 std::vector<TransportBlock> run_nve(System sys, const LennardJones& lj, const Params& p, int snapshot) {
     const int n_blocks = (p.method == "single") ? p.n_blocks : 1;
     const long origin_every = (p.method == "direct") ? 0 : p.origin_every / p.corr_every;
-    const double dt_corr = p.corr_every * p.dt;
 
     CorrelationAccumulator acc(static_cast<int>(p.corr_steps / p.corr_every), origin_every,
                                p.nve_steps / p.corr_every, n_blocks);
@@ -49,7 +61,7 @@ std::vector<TransportBlock> run_nve(System sys, const LennardJones& lj, const Pa
     std::vector<RunningAverage> T(n_blocks);
     std::vector<double> drift(n_blocks, 0.0);
 
-    acc.add(unwrapped.positions, sys.velocities);   // t = 0
+    acc.add(unwrapped.positions, sys.velocities, shear_components(pressure_tensor(sys)));   // t = 0
     for (long s = 1; s <= p.nve_steps; ++s) {
         integrate_step(sys, lj, p.dt);              // plain velocity Verlet
         const long b = (s - 1) * n_blocks / p.nve_steps;
@@ -57,7 +69,7 @@ std::vector<TransportBlock> run_nve(System sys, const LennardJones& lj, const Pa
         drift[b] = std::max(drift[b], std::abs((conserved_energy(sys) - E0) / E0));
         if (s % p.corr_every == 0) {
             unwrapped.update(sys);
-            acc.add(unwrapped.positions, sys.velocities);
+            acc.add(unwrapped.positions, sys.velocities, shear_components(pressure_tensor(sys)));
         }
     }
 
@@ -71,11 +83,65 @@ std::vector<TransportBlock> run_nve(System sys, const LennardJones& lj, const Pa
         r.T_mean = T[b].mean();
         r.drift = drift[b];
         r.curve = curves[b];
-        r.D_vacf = green_kubo_integral(r.curve.vacf, dt_corr).back();
-        r.D_msd = einstein_diffusion(r.curve.msd, dt_corr, p.fit_start, p.fit_end);
+        evaluate_block(r, p);
         blocks.push_back(r);
     }
     return blocks;
+}
+
+
+// ---------------------------------------------------------------- results
+
+// all result files and the summary on screen; shared by run_transport and combine_runs
+static void report(const Params& p, const std::vector<TransportBlock>& blocks, const std::vector<unsigned>& seeds) {
+    write_correlation_blocks(output_path(p, "corr_blocks.dat"), p, blocks, seeds);
+    write_vacf(output_path(p, "vacf.dat"), p, blocks);
+    write_msd(output_path(p, "msd.dat"), p, blocks);
+    write_diffusion(output_path(p, "diffusion.dat"), p, blocks);
+    write_viscosity(output_path(p, "viscosity.dat"), p, blocks);
+    write_viscosity_blocks(output_path(p, "viscosity_blocks.dat"), p, blocks);
+
+    std::vector<double> D_vacf, D_msd, eta, T;
+    double max_drift = 0.0;
+    for (const TransportBlock& b : blocks) {
+        D_vacf.push_back(b.D_vacf);
+        D_msd.push_back(b.D_msd);
+        eta.push_back(b.eta);
+        T.push_back(b.T_mean);
+        max_drift = std::max(max_drift, b.drift);
+    }
+    const MeanError gk = mean_and_error(D_vacf), ein = mean_and_error(D_msd), visc = mean_and_error(eta),
+                    T_nve = mean_and_error(T);
+    std::printf("# ---- summary (%s, %zu independent estimates)\n", p.method.c_str(), blocks.size());
+    std::printf("#   D (VACF) = %.5f +- %.5f A^2/ps\n", gk.mean, gk.error);
+    std::printf("#   D (MSD)  = %.5f +- %.5f A^2/ps      (1 A^2/ps = 1e-4 cm^2/s)\n", ein.mean, ein.error);
+    std::printf("#   eta      = %.5f +- %.5f mPa s       (integral to %.2f ps)\n", visc.mean, visc.error, p.visc_cutoff);
+    std::printf("#   NVE <T_kin> = %.3f +- %.3f K (target %.1f K), largest NVE energy deviation %.1e\n",
+                T_nve.mean, T_nve.error, p.T, max_drift);
+}
+
+
+std::vector<TransportBlock> combine_runs(const Params& p, const std::vector<std::string>& prefixes) {
+    if (prefixes.empty()) throw std::runtime_error("combine_runs: no runs given");
+    std::vector<TransportBlock> all;
+    std::vector<unsigned> seeds;
+    for (const std::string& prefix : prefixes) {
+        if (prefix == p.output_prefix)
+            throw std::runtime_error("combine_runs: output prefix '" + prefix + "' would overwrite an input");
+        std::vector<unsigned> new_seeds;
+        for (TransportBlock& b : read_correlation_blocks(prefix + "corr_blocks.dat", p, new_seeds)) {
+            evaluate_block(b, p);
+            all.push_back(b);
+        }
+        for (unsigned seed : new_seeds) {
+            if (std::find(seeds.begin(), seeds.end(), seed) != seeds.end())
+                throw std::runtime_error("combine_runs: seed " + std::to_string(seed) +
+                                         " appears twice (the same run would be counted twice)");
+            seeds.push_back(seed);
+        }
+    }
+    report(p, all, seeds);
+    return all;
 }
 
 
@@ -156,26 +222,9 @@ std::vector<TransportBlock> run_transport(const Params& p) {
     }
 
     // ---- results
-    write_correlation_blocks(output_path(p, "corr_blocks.dat"), p, blocks);
-    write_vacf(output_path(p, "vacf.dat"), p, blocks);
-    write_msd(output_path(p, "msd.dat"), p, blocks);
-    write_diffusion(output_path(p, "diffusion.dat"), p, blocks);
-
-    std::vector<double> D_vacf, D_msd, T;
-    double max_drift = 0.0;
-    for (const TransportBlock& b : blocks) {
-        D_vacf.push_back(b.D_vacf);
-        D_msd.push_back(b.D_msd);
-        T.push_back(b.T_mean);
-        max_drift = std::max(max_drift, b.drift);
-    }
-    const MeanError gk = mean_and_error(D_vacf), ein = mean_and_error(D_msd), T_nve = mean_and_error(T);
+    report(p, blocks, {p.seed});
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-    std::printf("# ---- summary (%s, %zu independent estimates, %.1f s)\n", p.method.c_str(), blocks.size(), seconds);
-    std::printf("#   D (VACF) = %.5f +- %.5f A^2/ps\n", gk.mean, gk.error);
-    std::printf("#   D (MSD)  = %.5f +- %.5f A^2/ps      (1 A^2/ps = 1e-4 cm^2/s)\n", ein.mean, ein.error);
-    std::printf("#   NVE <T_kin> = %.3f +- %.3f K (target %.1f K), largest NVE energy deviation %.1e\n",
-                T_nve.mean, T_nve.error, p.T, max_drift);
     std::printf("#   Delta E of H' over the NVT run (%ld steps): %.3e\n", drift.n, drift.delta_E());
+    std::printf("#   run time %.1f s\n", seconds);
     return blocks;
 }

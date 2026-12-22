@@ -1,6 +1,6 @@
 // header file for transport.cpp
 
-// transport coefficients from equilibrium time correlation functions (currently: diffusion).
+// transport coefficients from equilibrium time correlation functions (diffusion, shear viscosity).
 // One NVT (Nose-Hoover chain) run supplies starting configurations; correlation functions are
 // measured on NVE branches, which are copies, so the NVT run never notices them.
 //
@@ -10,6 +10,8 @@
 //   combined   n_snapshots, longer     many                       one per snapshot
 
 #pragma once
+#include <array>
+#include <string>
 #include <vector>
 #include "correlation.h"
 #include "force.h"
@@ -26,7 +28,12 @@ struct TransportBlock {
     CorrelationCurve curve;
     double D_vacf = 0.0;            // A^2 / ps, Green-Kubo, integrated to corr_steps
     double D_msd = 0.0;             // A^2 / ps, Einstein, slope over [fit_start, fit_end]
+    double eta = 0.0;               // mPa s, eqn. (13.3.18), integrated to visc_cutoff
+    std::array<double, N_SHEAR> eta_component{};   // the same from each shear component alone
 };
+
+// Fills D_vacf, D_msd, eta and eta_component from block.curve
+void evaluate_block(TransportBlock& block, const Params& p);
 
 // Mean, standard deviation and standard error of K + U along the NVT run
 struct EnergyStats {
@@ -45,3 +52,9 @@ std::vector<TransportBlock> run_nve(System sys, const LennardJones& lj, const Pa
 
 // Whole calculation for p.method; writes the output files and returns every estimate
 std::vector<TransportBlock> run_transport(const Params& p);
+
+// Merges finished jobs that differ only in seed (and number of snapshots): reads
+// <prefix>corr_blocks.dat of each, then writes the usual result files under p.output_prefix.
+// Throws if the jobs' settings differ from p or if two jobs share a seed.
+std::vector<TransportBlock> combine_runs(const Params& p, const std::vector<std::string>& prefixes);
+

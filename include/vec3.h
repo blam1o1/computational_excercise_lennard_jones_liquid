@@ -38,6 +38,14 @@ struct Vec3 {
     }
 };
 
+// Symmetric 3 x 3 tensor (pair virial, pressure): six independent components
+struct SymTensor {
+    double xx = 0.0, yy = 0.0, zz = 0.0;
+    double xy = 0.0, xz = 0.0, yz = 0.0;
+
+    double trace() const { return xx + yy + zz; }
+};
+
 
 // Vector operations
 

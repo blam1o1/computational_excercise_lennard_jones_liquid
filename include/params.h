@@ -9,7 +9,7 @@
 struct Params {
 
     // What to calculate
-    std::string mode = "structure"; // "structure" (g(r), S(q)) or "transport" (diffusion constant)
+    std::string mode = "structure"; // "structure" (g(r), S(q)) or "transport" (diffusion, viscosity)
 
     // System
     int N = 864;                    // number of particles, must be 4 n^3 (FCC supercell)
@@ -59,6 +59,7 @@ struct Params {
     int n_blocks = 10;              // blocks for error bars (single)
     double fit_start = 2.0;         // MSD slope is fitted over [fit_start, fit_end], ps
     double fit_end = 5.0;
+    double visc_cutoff = 2.0;       // upper limit of the viscosity integral, ps (fix it before the run)
 
     // Energy matching (single only): start the NVE run from a snapshot of typical energy
     bool energy_match = true;       // on / off

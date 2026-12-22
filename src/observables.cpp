@@ -39,6 +39,26 @@ double temperature(const std::vector<Vec3>& velocities, double mass) {
 }
 
 
+SymTensor pressure_tensor(const System& sys) {
+    const double V = sys.L * sys.L * sys.L;
+    SymTensor P = sys.virial_tensor;
+    for (const Vec3& v : sys.velocities) {
+        P.xx += sys.mass * v.x * v.x;
+        P.yy += sys.mass * v.y * v.y;
+        P.zz += sys.mass * v.z * v.z;
+        P.xy += sys.mass * v.x * v.y;
+        P.xz += sys.mass * v.x * v.z;
+        P.yz += sys.mass * v.y * v.z;
+    }
+    return {P.xx / V, P.yy / V, P.zz / V, P.xy / V, P.xz / V, P.yz / V};
+}
+
+
+ShearComponents shear_components(const SymTensor& P) {
+    return {P.xy, P.xz, P.yz, 0.5 * (P.xx - P.yy), 0.5 * (P.yy - P.zz), 0.5 * (P.xx - P.zz)};
+}
+
+
 // ---------------------------------------------------------------- running averages
 
 void EnergyDrift::start(double E_initial) {

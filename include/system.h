@@ -25,7 +25,8 @@ struct System {
 
     // set by compute_forces at the current positions
     double potential_energy = 0.0;  // amu A^2 / ps^2
-    double virial = 0.0;            // sum_{i<j} r_ij . F_ij (minimum image), for pressure later
+    double virial = 0.0;            // sum_{i<j} r_ij . F_ij (minimum image)
+    SymTensor virial_tensor;        // sum_{i<j} F_ij,a r_ij,b (same pairs); its trace is `virial`
 
     // time
     long step = 0;
