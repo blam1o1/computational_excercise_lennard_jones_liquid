@@ -1,0 +1,6 @@
+# diffusion constant, method = single, N = 864, T = 100 K, 2 independent estimates (error = standard error over them)
+# D_VACF: integral to 5 ps;  D_MSD: slope over 2 - 5 ps;  E = K + U at the start of the NVE run
+# block snapshot t_snap[ps]    E/N[eps]  <T_kin>[K]  max|dE/E|  origins D_VACF[A^2/ps] D_MSD[A^2/ps]
+      0        0     15.250   -3.961996     98.5429   1.92e-05      250       0.290638      0.294144
+      1        0     15.250   -3.961996     98.7651   1.58e-05      250       0.297905      0.293979
+# mean: <T_kin> = 98.6540 +- 0.1111 K, D_VACF = 0.294271 +- 0.003633, D_MSD = 0.294062 +- 0.000082 A^2/ps

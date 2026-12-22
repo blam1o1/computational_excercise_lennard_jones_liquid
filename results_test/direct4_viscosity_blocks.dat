@@ -1,0 +1,7 @@
+# shear viscosity, method = direct, N = 864, T = 100 K, 3 independent estimates (error = standard error over them)
+# integrals to visc_cutoff = 2 ps, mPa s;  eta = average of the six components
+# block snapshot  <T_kin>[K]         eta          xy          xz          yz   (xx-yy)/2   (yy-zz)/2   (xx-zz)/2
+      0        0     99.5347   -0.077788    0.013753   -0.134420   -0.093717   -0.161654   -0.017074   -0.073616
+      1        1    101.2034    0.152218   -0.354822   -0.034108    2.553968   -0.102550   -1.041997   -0.107186
+      2        2    102.2926   -0.041782   -0.455971   -0.049948   -0.731354    0.218894    0.772231   -0.004547
+# mean: eta = 0.0108825 +- 0.0714278 mPa s;  components: -0.26568 +- 0.142735, -0.072825 +- 0.0311349, 0.576299 +- 1.00582, -0.0151032 +- 0.118236, -0.0956134 +- 0.525193, -0.0617829 +- 0.0302144

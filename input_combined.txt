@@ -28,7 +28,7 @@ n_equil        10000    # equilibration steps
 thermo_every   100
 
 # Snapshots and NVE runs
-n_snapshots    40
+n_snapshots    200
 snapshot_every 1000     # NVT steps between snapshots (5 ps)
 nve_steps      4000     # 20 ps
 

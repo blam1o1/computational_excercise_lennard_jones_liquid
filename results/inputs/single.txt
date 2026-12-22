@@ -1,0 +1,48 @@
+# Diffusion constant and shear viscosity, single-trajectory method: one long NVE run, many time origins
+# Units: Angstrom, amu, K, ps. Potential lengths are in units of sigma.
+mode           transport
+method         single
+output_prefix  results/single_    # prepended to every output file name
+seed           102        # different for each method, so the three estimates are independent
+
+# System
+N              864      # 6 x 6 x 6 FCC supercell
+density        0.02     # A^-3
+mass           39.98    # amu
+
+# Lennard-Jones potential
+sigma          3.405    # A
+epsilon_K      119.8    # K
+rc_sigma       2.5
+lambda_sigma   0.1
+
+# NVT (snapshot source)
+T              100.0    # K
+thermostat     nhc
+nhc_M          5
+nhc_tau_steps  100
+nhc_nc         1
+nhc_nsy        7
+dt             0.005    # ps
+n_equil        10000    # equilibration steps
+thermo_every   100
+
+# Snapshots and NVE runs
+n_snapshots    1
+nve_steps      800000   # 1000 ps
+n_blocks       20       # 100 ps blocks for the error bars
+
+# Energy matching: start the NVE run from a snapshot with typical K + U
+energy_match       on
+energy_avg_steps   200000   # NVT steps for the mean and SD (100 ps)
+energy_tol         0.1     # accept within this many SD of the mean
+energy_check_every 50      # NVT steps between candidate snapshots
+energy_max_checks  5000
+
+# Correlation functions
+corr_steps     1000     # longest correlation time (5 ps)
+corr_every     4        # one point every 0.02 ps
+origin_every   40       # a new time origin every 0.2 ps
+fit_start      2.0      # MSD fit window, ps
+fit_end        5.0
+visc_cutoff    2.0      # upper limit of the viscosity integral, ps

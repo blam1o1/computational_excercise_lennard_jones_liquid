@@ -29,13 +29,13 @@ thermo_every   100
 
 # Snapshots and NVE runs
 n_snapshots    1
-nve_steps      200000   # 1000 ps
-n_blocks       10       # 100 ps blocks for the error bars
+nve_steps      800000   # 1000 ps
+n_blocks       20       # 100 ps blocks for the error bars
 
 # Energy matching: start the NVE run from a snapshot with typical K + U
 energy_match       on
-energy_avg_steps   20000   # NVT steps for the mean and SD (100 ps)
-energy_tol         1.0     # accept within this many SD of the mean
+energy_avg_steps   200000   # NVT steps for the mean and SD (100 ps)
+energy_tol         0.1     # accept within this many SD of the mean
 energy_check_every 50      # NVT steps between candidate snapshots
 energy_max_checks  5000
 

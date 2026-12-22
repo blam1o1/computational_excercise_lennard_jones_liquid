@@ -1,0 +1,4 @@
+# energy matching: E = K + U, NVT average over 2000 steps
+# <E>/N = -3.9508546 eps, SD = 0.038784817, error of mean = 0.0097810093; accept if |E - <E>| <= 1 SD
+#      step   time[ps]    E/N[eps]  (E-<E>)/SD  accepted
+       3050    15.2500   -3.961996     -0.2873         1

@@ -1,0 +1,5 @@
+# ---- summary (direct, 12 independent estimates)
+#   D (VACF) = 0.29213 +- 0.01279 A^2/ps
+#   D (MSD)  = 0.29165 +- 0.00578 A^2/ps      (1 A^2/ps = 1e-4 cm^2/s)
+#   eta      = 0.01176 +- 0.07001 mPa s       (integral to 2.00 ps)
+#   NVE <T_kin> = 101.109 +- 0.553 K (target 100.0 K), largest NVE energy deviation 1.9e-05

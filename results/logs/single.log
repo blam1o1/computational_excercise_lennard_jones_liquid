@@ -1,0 +1,26 @@
+# ---- parameters
+#   N = 864, density = 0.02 A^-3, mass = 39.98 amu
+#   L = 35.0882 A (derived)
+#   sigma = 3.405 A, epsilon/kB = 119.8 K (99.6073 amu A^2/ps^2)
+#   rc = 2.5 sigma = 8.5125 A, lambda = 0.1 sigma = 0.3405 A
+#   T = 100 K, thermostat = nhc
+#   NHC: M = 5, tau = 100 dt = 0.5 ps, nc = 1, nsy = 7
+#   dt = 0.005 ps, n_equil = 10000 (50 ps), n_prod = 50000 (250 ps)
+#   seed = 102, thermo_every = 100, traj_every = 1000, sample_every = 10
+#   g(r): dr = 0.05 A, r_max = L/2 = 17.5441 A; S(q): q = 0.5 ... 15 A^-1, dq = 0.01 A^-1
+#   mode = transport, method = single: 1 NVE run(s) of 800000 steps (4000 ps)
+#   correlation to 5 ps every 0.02 ps, origins: every 0.2 ps; MSD fit 2 - 5 ps, viscosity integral to 2 ps
+#   n_blocks = 20, energy_match = on: averaged over 200000 steps, tolerance 0.1 SD, checked every 50 steps
+#   output_prefix = results/single_
+# ---- run
+  equilibration: 10000 steps, <T_kin> = 98.087 K
+  NVT energy over 200000 steps: <K+U>/N = -3.93750 eps, SD 0.04426, error of mean 0.00129 (0.03 SD)
+  snapshot accepted at check 10: K+U is -0.074 SD from the mean (tolerance 0.100 SD)
+  NVE run 1 of 1 done
+# ---- summary (single, 20 independent estimates)
+#   D (VACF) = 0.29770 +- 0.00068 A^2/ps
+#   D (MSD)  = 0.29533 +- 0.00056 A^2/ps      (1 A^2/ps = 1e-4 cm^2/s)
+#   eta      = 0.18908 +- 0.00343 mPa s       (integral to 2.00 ps)
+#   NVE <T_kin> = 99.685 +- 0.011 K (target 100.0 K), largest NVE energy deviation 3.4e-05
+#   Delta E of H' over the NVT run (210500 steps): 1.344e-05
+#   run time 2361.2 s

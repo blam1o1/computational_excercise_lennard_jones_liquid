@@ -1,0 +1,40 @@
+# Diffusion constant and shear viscosity, direct method: many short NVE runs, one time origin each
+# Units: Angstrom, amu, K, ps. Potential lengths are in units of sigma.
+mode           transport
+method         direct
+output_prefix  results_test/direct2_    # prepended to every output file name
+seed           202        # different for each method, so the three estimates are independent
+
+# System
+N              864      # 6 x 6 x 6 FCC supercell
+density        0.02     # A^-3
+mass           39.98    # amu
+
+# Lennard-Jones potential
+sigma          3.405    # A
+epsilon_K      119.8    # K
+rc_sigma       2.5
+lambda_sigma   0.1
+
+# NVT (snapshot source)
+T              100.0    # K
+thermostat     nhc
+nhc_M          5
+nhc_tau_steps  100
+nhc_nc         1
+nhc_nsy        7
+dt             0.005    # ps
+n_equil        1000    # equilibration steps
+thermo_every   100
+
+# Snapshots and NVE runs
+n_snapshots    3
+snapshot_every 1000     # NVT steps between snapshots (5 ps)
+nve_steps      1000     # must equal corr_steps
+
+# Correlation functions
+corr_steps     1000     # longest correlation time (5 ps)
+corr_every     4        # one point every 0.02 ps
+fit_start      2.0      # MSD fit window, ps
+fit_end        5.0
+visc_cutoff    2.0      # upper limit of the viscosity integral, ps
